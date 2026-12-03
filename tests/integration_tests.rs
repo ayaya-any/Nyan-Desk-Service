@@ -1,0 +1,818 @@
+use nyan_desk_service::config::ServerConfig;
+use nyan_desk_service::protocol::{
+    hash_access_key, ClientSignal, NatType, RelayHandshake, RelayRole, ServerSignal,
+    StunProbeResponse, RELAY_RESPONSE_ERR_EXPIRED, RELAY_RESPONSE_OK, STUN_MAGIC,
+};
+use nyan_desk_service::start_service;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
+
+fn test_config(access_key: &str) -> ServerConfig {
+    ServerConfig {
+        bind_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        signal_port: 0,
+        stun_primary_port: 0,
+        stun_secondary_port: 0,
+        relay_port: 0,
+        metrics_bind: "127.0.0.1:0".to_string(),
+        access_key: access_key.to_string(),
+        ..ServerConfig::default()
+    }
+}
+
+async fn send_signal(stream: &mut TcpStream, msg: &ClientSignal) {
+    let body = serde_json::to_vec(msg).unwrap();
+    stream
+        .write_all(&(body.len() as u32).to_be_bytes())
+        .await
+        .unwrap();
+    stream.write_all(&body).await.unwrap();
+    stream.flush().await.unwrap();
+}
+
+async fn recv_signal(stream: &mut TcpStream) -> ServerSignal {
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf).await.unwrap();
+    let len = u32::from_be_bytes(len_buf) as usize;
+    let mut body = vec![0u8; len];
+    stream.read_exact(&mut body).await.unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+async fn stun_probe(sock: &UdpSocket, server: SocketAddr, tx_id: u64) -> StunProbeResponse {
+    let mut req = [0u8; 12];
+    req[0..4].copy_from_slice(&STUN_MAGIC);
+    req[4..12].copy_from_slice(&tx_id.to_be_bytes());
+    sock.send_to(&req, server).await.unwrap();
+
+    let mut resp_buf = [0u8; 512];
+    let (n, _) = sock.recv_from(&mut resp_buf).await.unwrap();
+    assert!(n > 4);
+    assert_eq!(&resp_buf[0..4], &STUN_MAGIC);
+    serde_json::from_slice(&resp_buf[4..n]).unwrap()
+}
+
+#[tokio::test]
+async fn test_dual_port_stun_and_nat_detection() {
+    let svc = start_service(test_config("")).await.unwrap();
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let local_port = sock.local_addr().unwrap().port();
+
+    let r1 = stun_probe(&sock, svc.stun_primary_addr, 1001).await;
+    let r2 = stun_probe(&sock, svc.stun_secondary_addr.unwrap(), 1002).await;
+
+    assert_eq!(r1.tx_id, 1001);
+    assert_eq!(r2.tx_id, 1002);
+    assert_eq!(r1.public_port, local_port);
+    assert_eq!(r2.public_port, local_port);
+    assert_eq!(r1.public_ip, "127.0.0.1");
+    assert_ne!(r1.server_port, r2.server_port);
+
+    svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_access_key_and_peer_query() {
+    let svc = start_service(test_config("secret-nyan")).await.unwrap();
+    let mut s = TcpStream::connect(svc.signal_addr).await.unwrap();
+
+    // Wrong key rejected
+    send_signal(
+        &mut s,
+        &ClientSignal::Register {
+            device_id: "123456789".into(),
+            host_name: "PC-A".into(),
+            host_enabled: true,
+            tcp_listen_port: 19527,
+            local_ips: vec!["127.0.0.1".into()],
+            udp_local_port: 50000,
+            public_udp_addr: None,
+            nat_type: NatType::OpenOrCone,
+            access_key_hash: Some(hash_access_key("wrong")),
+        },
+    )
+    .await;
+    match recv_signal(&mut s).await {
+        ServerSignal::RegisterAck { ok, .. } => assert!(!ok),
+        other => panic!("Unexpected: {other:?}"),
+    }
+
+    // Correct key accepted
+    send_signal(
+        &mut s,
+        &ClientSignal::Register {
+            device_id: "123 456 789".into(),
+            host_name: "PC-A".into(),
+            host_enabled: true,
+            tcp_listen_port: 19527,
+            local_ips: vec!["127.0.0.1".into()],
+            udp_local_port: 50000,
+            public_udp_addr: None,
+            nat_type: NatType::OpenOrCone,
+            access_key_hash: Some(hash_access_key("secret-nyan")),
+        },
+    )
+    .await;
+    match recv_signal(&mut s).await {
+        ServerSignal::RegisterAck { ok, relay_port, .. } => {
+            assert!(ok);
+            assert_eq!(relay_port, svc.relay_addr.port());
+        }
+        other => panic!("Unexpected: {other:?}"),
+    }
+
+    send_signal(
+        &mut s,
+        &ClientSignal::QueryPeer {
+            target_device_id: "123456789".into(),
+        },
+    )
+    .await;
+    match recv_signal(&mut s).await {
+        ServerSignal::PeerInfo {
+            online,
+            host_enabled,
+            host_name,
+            ..
+        } => {
+            assert!(online);
+            assert!(host_enabled);
+            assert_eq!(host_name.as_deref(), Some("PC-A"));
+        }
+        other => panic!("Unexpected: {other:?}"),
+    }
+
+    svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_p2p_hole_punch_coordination_and_udp_exchange() {
+    let svc = start_service(test_config("")).await.unwrap();
+
+    let host_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+    let host_stun = stun_probe(&host_udp, svc.stun_primary_addr, 1).await;
+    let client_stun = stun_probe(&client_udp, svc.stun_primary_addr, 2).await;
+
+    let mut host_sig = TcpStream::connect(svc.signal_addr).await.unwrap();
+    let mut client_sig = TcpStream::connect(svc.signal_addr).await.unwrap();
+
+    send_signal(
+        &mut host_sig,
+        &ClientSignal::Register {
+            device_id: "111222333".into(),
+            host_name: "HostPC".into(),
+            host_enabled: true,
+            tcp_listen_port: 19527,
+            local_ips: vec!["127.0.0.1".into()],
+            udp_local_port: host_udp.local_addr().unwrap().port(),
+            public_udp_addr: Some(format!("{}:{}", host_stun.public_ip, host_stun.public_port)),
+            nat_type: NatType::OpenOrCone,
+            access_key_hash: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_signal(&mut host_sig).await,
+        ServerSignal::RegisterAck { ok: true, .. }
+    ));
+
+    send_signal(
+        &mut client_sig,
+        &ClientSignal::Register {
+            device_id: "999888777".into(),
+            host_name: "ClientPC".into(),
+            host_enabled: true,
+            tcp_listen_port: 19527,
+            local_ips: vec!["127.0.0.1".into()],
+            udp_local_port: client_udp.local_addr().unwrap().port(),
+            public_udp_addr: Some(format!(
+                "{}:{}",
+                client_stun.public_ip, client_stun.public_port
+            )),
+            nat_type: NatType::OpenOrCone,
+            access_key_hash: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_signal(&mut client_sig).await,
+        ServerSignal::RegisterAck { ok: true, .. }
+    ));
+
+    // Client requests P2P connection to Host
+    send_signal(
+        &mut client_sig,
+        &ClientSignal::ConnectRequest {
+            target_device_id: "111222333".into(),
+            client_name: "ClientPC".into(),
+            local_ips: vec!["127.0.0.1".into()],
+            udp_local_port: client_udp.local_addr().unwrap().port(),
+            public_udp_addr: Some(format!(
+                "{}:{}",
+                client_stun.public_ip, client_stun.public_port
+            )),
+            nat_type: NatType::OpenOrCone,
+            prefer_p2p: true,
+        },
+    )
+    .await;
+
+    let (host_token, host_target) = match recv_signal(&mut host_sig).await {
+        ServerSignal::PunchCoordinate {
+            session_token,
+            role,
+            peer_public_udp_addr,
+            ..
+        } => {
+            assert_eq!(role, "host");
+            (session_token, peer_public_udp_addr.unwrap())
+        }
+        other => panic!("Host expected PunchCoordinate, got {other:?}"),
+    };
+
+    let (client_token, client_target) = match recv_signal(&mut client_sig).await {
+        ServerSignal::PunchCoordinate {
+            session_token,
+            role,
+            peer_public_udp_addr,
+            ..
+        } => {
+            assert_eq!(role, "client");
+            (session_token, peer_public_udp_addr.unwrap())
+        }
+        other => panic!("Client expected PunchCoordinate, got {other:?}"),
+    };
+
+    assert_eq!(host_token, client_token);
+
+    // Direct UDP hole-punch exchange between Host and Client!
+    host_udp.send_to(b"PUNCH_FROM_HOST", &host_target).await.unwrap();
+    client_udp
+        .send_to(b"PUNCH_FROM_CLIENT", &client_target)
+        .await
+        .unwrap();
+
+    let mut b1 = [0u8; 64];
+    let mut b2 = [0u8; 64];
+    let (n1, _) = client_udp.recv_from(&mut b1).await.unwrap();
+    let (n2, _) = host_udp.recv_from(&mut b2).await.unwrap();
+    assert_eq!(&b1[..n1], b"PUNCH_FROM_HOST");
+    assert_eq!(&b2[..n2], b"PUNCH_FROM_CLIENT");
+
+    send_signal(
+        &mut client_sig,
+        &ClientSignal::PunchResult {
+            session_token: client_token,
+            succeeded: true,
+        },
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let snap = svc.state.snapshot();
+    assert_eq!(snap.total_punch_attempts, 1);
+    assert_eq!(snap.total_punch_successes, 1);
+    assert_eq!(snap.pending_rooms, 0);
+
+    svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_relay_fallback_full_duplex_and_metrics_http() {
+    let svc = start_service(test_config("")).await.unwrap();
+
+    let mut host_sig = TcpStream::connect(svc.signal_addr).await.unwrap();
+    let mut client_sig = TcpStream::connect(svc.signal_addr).await.unwrap();
+
+    // Both symmetric NAT -> service routes directly to TCP Relay!
+    send_signal(
+        &mut host_sig,
+        &ClientSignal::Register {
+            device_id: "555666777".into(),
+            host_name: "SymHost".into(),
+            host_enabled: true,
+            tcp_listen_port: 19527,
+            local_ips: vec!["127.0.0.1".into()],
+            udp_local_port: 40001,
+            public_udp_addr: Some("127.0.0.1:40001".into()),
+            nat_type: NatType::Symmetric,
+            access_key_hash: None,
+        },
+    )
+    .await;
+    let _ = recv_signal(&mut host_sig).await;
+
+    send_signal(
+        &mut client_sig,
+        &ClientSignal::Register {
+            device_id: "777666555".into(),
+            host_name: "SymClient".into(),
+            host_enabled: true,
+            tcp_listen_port: 19527,
+            local_ips: vec!["127.0.0.1".into()],
+            udp_local_port: 40002,
+            public_udp_addr: Some("127.0.0.1:40002".into()),
+            nat_type: NatType::Symmetric,
+            access_key_hash: None,
+        },
+    )
+    .await;
+    let _ = recv_signal(&mut client_sig).await;
+
+    send_signal(
+        &mut client_sig,
+        &ClientSignal::ConnectRequest {
+            target_device_id: "555666777".into(),
+            client_name: "SymClient".into(),
+            local_ips: vec!["127.0.0.1".into()],
+            udp_local_port: 40002,
+            public_udp_addr: Some("127.0.0.1:40002".into()),
+            nat_type: NatType::Symmetric,
+            prefer_p2p: true,
+        },
+    )
+    .await;
+
+    let token_h = match recv_signal(&mut host_sig).await {
+        ServerSignal::RelayReady {
+            session_token,
+            role,
+            ..
+        } => {
+            assert_eq!(role, "host");
+            session_token
+        }
+        other => panic!("Expected RelayReady for host, got {other:?}"),
+    };
+    let token_c = match recv_signal(&mut client_sig).await {
+        ServerSignal::RelayReady {
+            session_token,
+            role,
+            ..
+        } => {
+            assert_eq!(role, "client");
+            session_token
+        }
+        other => panic!("Expected RelayReady for client, got {other:?}"),
+    };
+    assert_eq!(token_h, token_c);
+
+    // Verify unknown token is rejected cleanly on relay port
+    {
+        let mut bad = TcpStream::connect(svc.relay_addr).await.unwrap();
+        let bad_hs = RelayHandshake {
+            role: RelayRole::Client,
+            session_token: "0123456789abcdef0123456789abcdef".into(),
+        };
+        bad.write_all(&bad_hs.encode()).await.unwrap();
+        let mut ack = [0u8; 4];
+        bad.read_exact(&mut ack).await.unwrap();
+        assert_eq!(ack, RELAY_RESPONSE_ERR_EXPIRED);
+    }
+
+    // Connect both Host & Client to TCP Relay port
+    let mut host_relay = TcpStream::connect(svc.relay_addr).await.unwrap();
+    let mut client_relay = TcpStream::connect(svc.relay_addr).await.unwrap();
+
+    host_relay
+        .write_all(
+            &RelayHandshake {
+                role: RelayRole::Host,
+                session_token: token_h.clone(),
+            }
+            .encode(),
+        )
+        .await
+        .unwrap();
+    client_relay
+        .write_all(
+            &RelayHandshake {
+                role: RelayRole::Client,
+                session_token: token_c.clone(),
+            }
+            .encode(),
+        )
+        .await
+        .unwrap();
+
+    let mut ack_h = [0u8; 4];
+    let mut ack_c = [0u8; 4];
+    host_relay.read_exact(&mut ack_h).await.unwrap();
+    client_relay.read_exact(&mut ack_c).await.unwrap();
+    assert_eq!(ack_h, RELAY_RESPONSE_OK);
+    assert_eq!(ack_c, RELAY_RESPONSE_OK);
+
+    // Full-duplex 128 KB encrypted-opaque payload test
+    let payload_c2h: Vec<u8> = (0..(128 * 1024)).map(|i| (i % 251) as u8).collect();
+    let payload_h2c: Vec<u8> = (0..(128 * 1024)).map(|i| ((i * 7) % 251) as u8).collect();
+
+    let c2h_expected = payload_c2h.clone();
+    let h2c_expected = payload_h2c.clone();
+
+    let (mut hr, mut hw) = host_relay.into_split();
+    let (mut cr, mut cw) = client_relay.into_split();
+
+    let t1 = tokio::spawn(async move {
+        cw.write_all(&payload_c2h).await.unwrap();
+        cw.shutdown().await.unwrap();
+    });
+    let t2 = tokio::spawn(async move {
+        hw.write_all(&payload_h2c).await.unwrap();
+        hw.shutdown().await.unwrap();
+    });
+
+    let mut got_at_host = Vec::new();
+    let mut got_at_client = Vec::new();
+    let (r1, r2) = tokio::join!(
+        hr.read_to_end(&mut got_at_host),
+        cr.read_to_end(&mut got_at_client)
+    );
+    r1.unwrap();
+    r2.unwrap();
+    t1.await.unwrap();
+    t2.await.unwrap();
+
+    assert_eq!(got_at_host, c2h_expected);
+    assert_eq!(got_at_client, h2c_expected);
+
+    // Verify HTTP /stats endpoint
+    let (status, _, body) =
+        http_request(svc.metrics_addr.unwrap(), "GET", "/stats", None, None).await;
+    assert!(status.contains("200 OK"), "status={status}");
+    assert!(body.contains("\"total_relay_sessions\": 1"));
+    assert!(body.contains("\"total_relayed_bytes\": 262144"));
+
+    svc.shutdown().await;
+}
+
+async fn http_request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    bearer_token: Option<&str>,
+    json_body: Option<&str>,
+) -> (String, String, String) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+    if let Some(tok) = bearer_token {
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    if let Some(body) = json_body {
+        req.push_str("Content-Type: application/json\r\n");
+        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        req.push_str("\r\n");
+        req.push_str(body);
+    } else {
+        req.push_str("\r\n");
+    }
+    stream.write_all(req.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status = head.lines().next().unwrap_or("").to_string();
+    (status, head.to_string(), body.to_string())
+}
+
+#[tokio::test]
+async fn test_admin_embedded_m3_spa_and_auth_token() {
+    let mut cfg = test_config("");
+    cfg.admin_token = "super-secret-admin".to_string();
+    let svc = start_service(cfg).await.unwrap();
+    let addr = svc.metrics_addr.unwrap();
+
+    // 1. Embedded React Material 3 SPA index served at /
+    let (status, headers, body) = http_request(addr, "GET", "/", None, None).await;
+    assert!(status.contains("200 OK"), "status={status}");
+    assert!(headers.to_lowercase().contains("text/html"));
+    assert!(body.contains("Material 3"));
+
+    // 2. Unknown /api/* path must return 404 (not SPA fallback)
+    let (status_404, _, _) = http_request(addr, "GET", "/api/does-not-exist", None, None).await;
+    assert!(status_404.contains("404"), "status={status_404}");
+
+    // 3. Auth status & unauthorized rejection
+    let (st_auth, _, body_auth) =
+        http_request(addr, "GET", "/api/admin/auth/status", None, None).await;
+    assert!(st_auth.contains("200 OK"));
+    let auth_json: serde_json::Value = serde_json::from_str(&body_auth).unwrap();
+    assert_eq!(auth_json["auth_required"], true);
+    assert_eq!(auth_json["authenticated"], false);
+
+    let (st_unauth, _, _) = http_request(addr, "GET", "/api/admin/overview", None, None).await;
+    assert!(st_unauth.contains("401"), "expected 401, got {st_unauth}");
+
+    // 4. Login verification
+    let (st_bad_login, _, _) = http_request(
+        addr,
+        "POST",
+        "/api/admin/auth/login",
+        None,
+        Some(r#"{"token":"wrong-token"}"#),
+    )
+    .await;
+    assert!(st_bad_login.contains("401"));
+
+    let (st_ok_login, _, _) = http_request(
+        addr,
+        "POST",
+        "/api/admin/auth/login",
+        None,
+        Some(r#"{"token":"super-secret-admin"}"#),
+    )
+    .await;
+    assert!(st_ok_login.contains("200 OK"));
+
+    // 5. Authorized overview returns full JSON payload
+    let (st_ov, _, body_ov) = http_request(
+        addr,
+        "GET",
+        "/api/admin/overview",
+        Some("super-secret-admin"),
+        None,
+    )
+    .await;
+    assert!(st_ov.contains("200 OK"));
+    let ov: serde_json::Value = serde_json::from_str(&body_ov).unwrap();
+    assert_eq!(ov["server"]["admin_auth_enabled"], true);
+    assert_eq!(ov["server"]["signal_port"], svc.signal_addr.port());
+    assert_eq!(ov["server"]["relay_port"], svc.relay_addr.port());
+
+    svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_admin_peer_kick_and_acl_block_unblock() {
+    let svc = start_service(test_config("")).await.unwrap();
+    let addr = svc.metrics_addr.unwrap();
+
+    // Register a peer
+    let mut peer_sig = TcpStream::connect(svc.signal_addr).await.unwrap();
+    send_signal(
+        &mut peer_sig,
+        &ClientSignal::Register {
+            device_id: "314159265".into(),
+            host_name: "ManagedPC".into(),
+            host_enabled: true,
+            tcp_listen_port: 19527,
+            local_ips: vec!["127.0.0.1".into()],
+            udp_local_port: 41234,
+            public_udp_addr: Some("127.0.0.1:41234".into()),
+            nat_type: NatType::OpenOrCone,
+            access_key_hash: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_signal(&mut peer_sig).await,
+        ServerSignal::RegisterAck { ok: true, .. }
+    ));
+
+    // Confirm peer shows up in /api/admin/peers
+    let (_, _, peers_body) = http_request(addr, "GET", "/api/admin/peers", None, None).await;
+    assert!(peers_body.contains("314159265"));
+    assert!(peers_body.contains("ManagedPC"));
+
+    // Kick peer via Admin API
+    let (st_kick, _, body_kick) =
+        http_request(addr, "POST", "/api/admin/peers/314159265/kick", None, None).await;
+    assert!(st_kick.contains("200 OK"));
+    assert!(body_kick.contains("\"ok\":true"));
+
+    // Peer's TCP signaling socket should observe EOF promptly
+    let mut eof_buf = [0u8; 8];
+    let read_res = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        peer_sig.read(&mut eof_buf),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read_res.unwrap(), 0, "kicked peer stream should close");
+    assert_eq!(svc.state.peers.len(), 0);
+
+    // Block device via ACL API
+    let (st_blk, _, _) = http_request(
+        addr,
+        "POST",
+        "/api/admin/acl/block",
+        None,
+        Some(r#"{"kind":"device","value":"314 159 265"}"#),
+    )
+    .await;
+    assert!(st_blk.contains("200 OK"));
+
+    // Re-registering blocked device must be rejected
+    let mut blocked_sig = TcpStream::connect(svc.signal_addr).await.unwrap();
+    send_signal(
+        &mut blocked_sig,
+        &ClientSignal::Register {
+            device_id: "314159265".into(),
+            host_name: "ManagedPC".into(),
+            host_enabled: true,
+            tcp_listen_port: 19527,
+            local_ips: vec!["127.0.0.1".into()],
+            udp_local_port: 41234,
+            public_udp_addr: None,
+            nat_type: NatType::OpenOrCone,
+            access_key_hash: None,
+        },
+    )
+    .await;
+    match recv_signal(&mut blocked_sig).await {
+        ServerSignal::RegisterAck { ok, error, .. } => {
+            assert!(!ok);
+            assert!(error.unwrap_or_default().contains("封禁"));
+        }
+        other => panic!("Unexpected: {other:?}"),
+    }
+
+    // Unblock device and confirm registration works again
+    let (st_unblk, _, _) = http_request(
+        addr,
+        "POST",
+        "/api/admin/acl/unblock",
+        None,
+        Some(r#"{"kind":"device","value":"314159265"}"#),
+    )
+    .await;
+    assert!(st_unblk.contains("200 OK"));
+
+    let mut unblocked_sig = TcpStream::connect(svc.signal_addr).await.unwrap();
+    send_signal(
+        &mut unblocked_sig,
+        &ClientSignal::Register {
+            device_id: "314159265".into(),
+            host_name: "ManagedPC".into(),
+            host_enabled: true,
+            tcp_listen_port: 19527,
+            local_ips: vec!["127.0.0.1".into()],
+            udp_local_port: 41234,
+            public_udp_addr: None,
+            nat_type: NatType::OpenOrCone,
+            access_key_hash: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_signal(&mut unblocked_sig).await,
+        ServerSignal::RegisterAck { ok: true, .. }
+    ));
+
+    svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_admin_live_relay_kick_and_runtime_config_hot_reload() {
+    let svc = start_service(test_config("")).await.unwrap();
+    let addr = svc.metrics_addr.unwrap();
+
+    // 1. Hot-reload runtime config via PUT /api/admin/config
+    let (st_put, _, body_put) = http_request(
+        addr,
+        "PUT",
+        "/api/admin/config",
+        None,
+        Some(
+            r#"{"max_relay_sessions":64,"relay_max_mbps_per_session":50,"punch_timeout_ms":4200,"access_key":"hot-key-2026"}"#,
+        ),
+    )
+    .await;
+    assert!(st_put.contains("200 OK"));
+    let cfg_json: serde_json::Value = serde_json::from_str(&body_put).unwrap();
+    assert_eq!(cfg_json["max_relay_sessions"], 64);
+    assert_eq!(cfg_json["relay_max_mbps_per_session"], 50);
+    assert_eq!(cfg_json["punch_timeout_ms"], 4200);
+    assert_eq!(cfg_json["access_key_set"], true);
+
+    // Clear access key back to open mode for relay bridge test
+    let (st_clear, _, body_clear) = http_request(
+        addr,
+        "PUT",
+        "/api/admin/config",
+        None,
+        Some(r#"{"access_key":""}"#),
+    )
+    .await;
+    assert!(st_clear.contains("200 OK"));
+    let cleared: serde_json::Value = serde_json::from_str(&body_clear).unwrap();
+    assert_eq!(cleared["access_key_set"], false);
+
+    // 2. Establish an active relay bridge and force-kick it via Admin API
+    let mut host_sig = TcpStream::connect(svc.signal_addr).await.unwrap();
+    let mut client_sig = TcpStream::connect(svc.signal_addr).await.unwrap();
+
+    send_signal(
+        &mut host_sig,
+        &ClientSignal::Register {
+            device_id: "222333444".into(),
+            host_name: "RelayHost".into(),
+            host_enabled: true,
+            tcp_listen_port: 19527,
+            local_ips: vec!["127.0.0.1".into()],
+            udp_local_port: 43001,
+            public_udp_addr: Some("127.0.0.1:43001".into()),
+            nat_type: NatType::Symmetric,
+            access_key_hash: None,
+        },
+    )
+    .await;
+    let _ = recv_signal(&mut host_sig).await;
+
+    send_signal(
+        &mut client_sig,
+        &ClientSignal::Register {
+            device_id: "444333222".into(),
+            host_name: "RelayClient".into(),
+            host_enabled: true,
+            tcp_listen_port: 19527,
+            local_ips: vec!["127.0.0.1".into()],
+            udp_local_port: 43002,
+            public_udp_addr: Some("127.0.0.1:43002".into()),
+            nat_type: NatType::Symmetric,
+            access_key_hash: None,
+        },
+    )
+    .await;
+    let _ = recv_signal(&mut client_sig).await;
+
+    send_signal(
+        &mut client_sig,
+        &ClientSignal::ConnectRequest {
+            target_device_id: "222333444".into(),
+            client_name: "RelayClient".into(),
+            local_ips: vec!["127.0.0.1".into()],
+            udp_local_port: 43002,
+            public_udp_addr: Some("127.0.0.1:43002".into()),
+            nat_type: NatType::Symmetric,
+            prefer_p2p: false,
+        },
+    )
+    .await;
+
+    let token = match recv_signal(&mut host_sig).await {
+        ServerSignal::RelayReady { session_token, .. } => session_token,
+        other => panic!("Unexpected: {other:?}"),
+    };
+    let _ = recv_signal(&mut client_sig).await;
+
+    let mut host_relay = TcpStream::connect(svc.relay_addr).await.unwrap();
+    let mut client_relay = TcpStream::connect(svc.relay_addr).await.unwrap();
+    host_relay
+        .write_all(
+            &RelayHandshake {
+                role: RelayRole::Host,
+                session_token: token.clone(),
+            }
+            .encode(),
+        )
+        .await
+        .unwrap();
+    client_relay
+        .write_all(
+            &RelayHandshake {
+                role: RelayRole::Client,
+                session_token: token.clone(),
+            }
+            .encode(),
+        )
+        .await
+        .unwrap();
+
+    let mut ack = [0u8; 4];
+    host_relay.read_exact(&mut ack).await.unwrap();
+    assert_eq!(ack, RELAY_RESPONSE_OK);
+    client_relay.read_exact(&mut ack).await.unwrap();
+    assert_eq!(ack, RELAY_RESPONSE_OK);
+
+    // Send a small chunk so the relay is active and visible in /api/admin/relays
+    client_relay.write_all(b"hello-relay-admin").await.unwrap();
+    let mut echo_buf = [0u8; 17];
+    host_relay.read_exact(&mut echo_buf).await.unwrap();
+    assert_eq!(&echo_buf, b"hello-relay-admin");
+
+    let (st_relays, _, body_relays) =
+        http_request(addr, "GET", "/api/admin/relays", None, None).await;
+    assert!(st_relays.contains("200 OK"));
+    assert!(body_relays.contains(&token));
+    assert!(body_relays.contains("RelayHost"));
+
+    // Kick the active relay via Admin API
+    let kick_path = format!("/api/admin/relays/{token}/kick");
+    let (st_kick, _, body_kick) = http_request(addr, "POST", &kick_path, None, None).await;
+    assert!(st_kick.contains("200 OK"));
+    assert!(body_kick.contains("\"ok\":true"));
+
+    // Both relay endpoints should observe EOF promptly
+    let mut buf = [0u8; 8];
+    let r = tokio::time::timeout(std::time::Duration::from_secs(2), host_relay.read(&mut buf))
+        .await
+        .unwrap();
+    assert_eq!(r.unwrap(), 0, "kicked relay host socket should close");
+
+    svc.shutdown().await;
+}

@@ -1,0 +1,614 @@
+use crate::protocol::{
+    verify_access_key, ClientSignal, NatType, ServerSignal, MAX_SIGNAL_FRAME_LEN,
+};
+use crate::state::{AppState, PeerRecord, RelayRoom};
+use anyhow::{bail, Result};
+use chrono::Utc;
+use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, watch};
+use tracing::{debug, info, warn};
+
+pub async fn run_signal_server(
+    listener: TcpListener,
+    state: Arc<AppState>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let addr = listener.local_addr().ok();
+    info!(?addr, "TCP Signaling / Rendezvous server started");
+
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, peer_addr)) => {
+                        let _ = stream.set_nodelay(true);
+                        let st = Arc::clone(&state);
+                        tokio::spawn(async move {
+                            if let Err(err) = handle_signal_client(stream, peer_addr, st).await {
+                                debug!(%peer_addr, error = %err, "Signaling client closed");
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "Signaling accept error");
+                    }
+                }
+            }
+        }
+    }
+
+    info!("TCP Signaling server stopped");
+}
+
+async fn read_signal_frame<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Option<ClientSignal>> {
+    let mut len_buf = [0u8; 4];
+    match reader.read_exact(&mut len_buf).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_SIGNAL_FRAME_LEN {
+        bail!("Invalid signaling frame length: {}", len);
+    }
+    let mut body = vec![0u8; len];
+    reader.read_exact(&mut body).await?;
+    let msg = serde_json::from_slice::<ClientSignal>(&body)?;
+    Ok(Some(msg))
+}
+
+async fn write_signal_frame<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    msg: &ServerSignal,
+) -> Result<()> {
+    let body = serde_json::to_vec(msg)?;
+    let len = (body.len() as u32).to_be_bytes();
+    writer.write_all(&len).await?;
+    writer.write_all(&body).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+fn normalize_device_id(raw: &str) -> String {
+    raw.chars().filter(|c| c.is_ascii_alphanumeric()).collect()
+}
+
+fn format_udp_candidates(ips: &[String], port: u16) -> Vec<String> {
+    if port == 0 {
+        return Vec::new();
+    }
+    ips.iter()
+        .filter(|ip| !ip.is_empty())
+        .map(|ip| format!("{ip}:{port}"))
+        .collect()
+}
+
+fn format_tcp_candidates(ips: &[String], port: u16) -> Vec<String> {
+    if port == 0 {
+        return Vec::new();
+    }
+    ips.iter()
+        .filter(|ip| !ip.is_empty())
+        .map(|ip| format!("{ip}:{port}"))
+        .collect()
+}
+
+async fn handle_signal_client(
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+    state: Arc<AppState>,
+) -> Result<()> {
+    let observed_ip = peer_addr.ip().to_string();
+    let conn_id = state.next_connection_id();
+    let (mut reader, mut writer) = stream.into_split();
+    let (tx, mut rx) = mpsc::unbounded_channel::<ServerSignal>();
+    let (kick_tx, mut kick_rx) = watch::channel(false);
+
+    let mut writer_kick = kick_rx.clone();
+    let writer_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = writer_kick.changed() => {
+                    if *writer_kick.borrow() {
+                        break;
+                    }
+                }
+                msg = rx.recv() => {
+                    match msg {
+                        Some(m) => {
+                            if write_signal_frame(&mut writer, &m).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+    });
+
+    let mut registered_device_id: Option<String> = None;
+
+    loop {
+        let next_msg = tokio::select! {
+            _ = kick_rx.changed() => {
+                if *kick_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            res = read_signal_frame(&mut reader) => res?,
+        };
+
+        let Some(msg) = next_msg else {
+            break;
+        };
+
+        match msg {
+            ClientSignal::Register {
+                device_id,
+                host_name,
+                host_enabled,
+                tcp_listen_port,
+                local_ips,
+                udp_local_port,
+                public_udp_addr,
+                nat_type,
+                access_key_hash,
+            } => {
+                let rt = state.runtime_config();
+                let norm_id = normalize_device_id(&device_id);
+
+                if state.is_blocked(&norm_id, &observed_ip) {
+                    state
+                        .metrics
+                        .total_rejected_auths
+                        .fetch_add(1, Ordering::Relaxed);
+                    state.push_event(
+                        "error",
+                        "security",
+                        format!("拦截封禁来源注册请求: {} ({})", norm_id, observed_ip),
+                    );
+                    let _ = tx.send(ServerSignal::RegisterAck {
+                        ok: false,
+                        error: Some("该设备或 IP 已被管理员封禁".to_string()),
+                        observed_ip: observed_ip.clone(),
+                        relay_port: state.relay_port(),
+                        stun_primary_port: state.stun_primary_port(),
+                        stun_secondary_port: state.stun_secondary_port(),
+                    });
+                    continue;
+                }
+
+                if !verify_access_key(&rt.access_key, access_key_hash.as_deref()) {
+                    state
+                        .metrics
+                        .total_rejected_auths
+                        .fetch_add(1, Ordering::Relaxed);
+                    state.push_event(
+                        "warn",
+                        "security",
+                        format!("拒绝错误 Access Key 注册: {} ({})", norm_id, observed_ip),
+                    );
+                    let _ = tx.send(ServerSignal::RegisterAck {
+                        ok: false,
+                        error: Some("服务访问密钥 (Access Key) 校验失败".to_string()),
+                        observed_ip: observed_ip.clone(),
+                        relay_port: state.relay_port(),
+                        stun_primary_port: state.stun_primary_port(),
+                        stun_secondary_port: state.stun_secondary_port(),
+                    });
+                    continue;
+                }
+
+                if norm_id.len() < 6 {
+                    let _ = tx.send(ServerSignal::RegisterAck {
+                        ok: false,
+                        error: Some("设备码格式无效（至少 6 位）".to_string()),
+                        observed_ip: observed_ip.clone(),
+                        relay_port: state.relay_port(),
+                        stun_primary_port: state.stun_primary_port(),
+                        stun_secondary_port: state.stun_secondary_port(),
+                    });
+                    continue;
+                }
+
+                if let Some(prev_id) = &registered_device_id {
+                    if prev_id != &norm_id {
+                        state.peers.remove_if(prev_id, |_, p| p.conn_id == conn_id);
+                    }
+                }
+
+                let display_name = if host_name.is_empty() {
+                    observed_ip.clone()
+                } else {
+                    host_name
+                };
+
+                let rec = PeerRecord {
+                    conn_id,
+                    device_id: norm_id.clone(),
+                    host_name: display_name.clone(),
+                    host_enabled,
+                    observed_ip: observed_ip.clone(),
+                    tcp_listen_port,
+                    local_ips,
+                    udp_local_port,
+                    public_udp_addr,
+                    nat_type,
+                    connected_at_ms: Utc::now().timestamp_millis(),
+                    last_seen: Instant::now(),
+                    signal_tx: tx.clone(),
+                    kick_tx: kick_tx.clone(),
+                };
+
+                info!(
+                    device_id = %norm_id,
+                    %peer_addr,
+                    host_enabled,
+                    ?nat_type,
+                    "Peer registered"
+                );
+                state.push_event(
+                    "info",
+                    "peer",
+                    format!("设备 {} ({}) 已上线 · {}", norm_id, display_name, observed_ip),
+                );
+                state.peers.insert(norm_id.clone(), rec);
+                registered_device_id = Some(norm_id);
+
+                let _ = tx.send(ServerSignal::RegisterAck {
+                    ok: true,
+                    error: None,
+                    observed_ip: observed_ip.clone(),
+                    relay_port: state.relay_port(),
+                    stun_primary_port: state.stun_primary_port(),
+                    stun_secondary_port: state.stun_secondary_port(),
+                });
+            }
+
+            ClientSignal::Heartbeat {
+                host_enabled,
+                udp_local_port,
+                public_udp_addr,
+                nat_type,
+            } => {
+                if let Some(ref dev_id) = registered_device_id {
+                    if let Some(mut peer) = state.peers.get_mut(dev_id) {
+                        if peer.conn_id == conn_id {
+                            peer.host_enabled = host_enabled;
+                            peer.udp_local_port = udp_local_port;
+                            peer.public_udp_addr = public_udp_addr;
+                            peer.nat_type = nat_type;
+                            peer.last_seen = Instant::now();
+                        }
+                    }
+                }
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                let _ = tx.send(ServerSignal::HeartbeatAck {
+                    server_time_ms: now_ms,
+                });
+            }
+
+            ClientSignal::QueryPeer { target_device_id } => {
+                let norm = normalize_device_id(&target_device_id);
+                if let Some(peer) = state.peers.get(&norm) {
+                    let _ = tx.send(ServerSignal::PeerInfo {
+                        target_device_id: norm,
+                        online: true,
+                        host_enabled: peer.host_enabled,
+                        host_name: Some(peer.host_name.clone()),
+                        nat_type: peer.nat_type,
+                    });
+                } else {
+                    let _ = tx.send(ServerSignal::PeerInfo {
+                        target_device_id: norm,
+                        online: false,
+                        host_enabled: false,
+                        host_name: None,
+                        nat_type: NatType::Unknown,
+                    });
+                }
+            }
+
+            ClientSignal::ConnectRequest {
+                target_device_id,
+                client_name,
+                local_ips: client_local_ips,
+                udp_local_port: client_udp_port,
+                public_udp_addr: client_public_udp,
+                nat_type: client_nat,
+                prefer_p2p,
+            } => {
+                let Some(ref my_id) = registered_device_id else {
+                    let _ = tx.send(ServerSignal::ConnectError {
+                        target_device_id,
+                        error: "客户端尚未注册到信令服务器".to_string(),
+                    });
+                    continue;
+                };
+
+                let target_id = normalize_device_id(&target_device_id);
+                let target_snapshot = state.peers.get(&target_id).map(|p| {
+                    (
+                        p.device_id.clone(),
+                        p.host_name.clone(),
+                        p.host_enabled,
+                        p.tcp_listen_port,
+                        p.local_ips.clone(),
+                        p.udp_local_port,
+                        p.public_udp_addr.clone(),
+                        p.nat_type,
+                        p.signal_tx.clone(),
+                    )
+                });
+
+                let Some((
+                    host_id,
+                    host_name,
+                    host_enabled,
+                    host_tcp_port,
+                    host_local_ips,
+                    host_udp_port,
+                    host_public_udp,
+                    host_nat,
+                    host_tx,
+                )) = target_snapshot
+                else {
+                    let _ = tx.send(ServerSignal::ConnectError {
+                        target_device_id: target_id,
+                        error: "目标设备不在线或未连接到中继服务".to_string(),
+                    });
+                    continue;
+                };
+
+                if !host_enabled {
+                    let _ = tx.send(ServerSignal::ConnectError {
+                        target_device_id: target_id,
+                        error: "目标设备当前已关闭被控开关".to_string(),
+                    });
+                    continue;
+                }
+
+                let rt = state.runtime_config();
+                let session_token = AppState::generate_session_token();
+                let relay_port = state.relay_port();
+                let client_display = if client_name.is_empty() {
+                    observed_ip.clone()
+                } else {
+                    client_name
+                };
+
+                let both_symmetric =
+                    host_nat == NatType::Symmetric && client_nat == NatType::Symmetric;
+                let has_udp_candidates = host_public_udp.is_some()
+                    || !format_udp_candidates(&host_local_ips, host_udp_port).is_empty();
+                let client_has_udp = client_public_udp.is_some() || client_udp_port > 0;
+                let try_p2p = prefer_p2p && !both_symmetric && has_udp_candidates && client_has_udp;
+
+                state.relay_rooms.insert(
+                    session_token.clone(),
+                    RelayRoom {
+                        session_token: session_token.clone(),
+                        host_device_id: host_id.clone(),
+                        host_name: host_name.clone(),
+                        client_device_id: my_id.clone(),
+                        client_name: client_display.clone(),
+                        created_at: Instant::now(),
+                        created_at_ms: Utc::now().timestamp_millis(),
+                        relay_notified: !try_p2p,
+                        waiting_host: None,
+                        waiting_client: None,
+                    },
+                );
+
+                if try_p2p {
+                    state
+                        .metrics
+                        .total_punch_attempts
+                        .fetch_add(1, Ordering::Relaxed);
+                    state.push_event(
+                        "info",
+                        "punch",
+                        format!(
+                            "协调 P2P 打洞: {} ({}) → {} ({})",
+                            client_display, my_id, host_name, host_id
+                        ),
+                    );
+
+                    let host_msg = ServerSignal::PunchCoordinate {
+                        session_token: session_token.clone(),
+                        role: "host".to_string(),
+                        peer_device_id: my_id.clone(),
+                        peer_name: client_display.clone(),
+                        peer_public_udp_addr: client_public_udp.clone(),
+                        peer_local_udp_addrs: format_udp_candidates(
+                            &client_local_ips,
+                            client_udp_port,
+                        ),
+                        peer_local_tcp_addrs: Vec::new(),
+                        punch_timeout_ms: rt.punch_timeout_ms,
+                        relay_port,
+                    };
+
+                    let client_msg = ServerSignal::PunchCoordinate {
+                        session_token: session_token.clone(),
+                        role: "client".to_string(),
+                        peer_device_id: host_id.clone(),
+                        peer_name: host_name.clone(),
+                        peer_public_udp_addr: host_public_udp.clone(),
+                        peer_local_udp_addrs: format_udp_candidates(&host_local_ips, host_udp_port),
+                        peer_local_tcp_addrs: format_tcp_candidates(&host_local_ips, host_tcp_port),
+                        punch_timeout_ms: rt.punch_timeout_ms,
+                        relay_port,
+                    };
+
+                    if host_tx.send(host_msg).is_err() {
+                        state.relay_rooms.remove(&session_token);
+                        let _ = tx.send(ServerSignal::ConnectError {
+                            target_device_id: host_id,
+                            error: "目标设备信令通道已断开".to_string(),
+                        });
+                        continue;
+                    }
+                    let _ = tx.send(client_msg);
+                } else {
+                    let reason = if !prefer_p2p {
+                        "用户配置为优先中继模式"
+                    } else if both_symmetric {
+                        "双方均为对称型 NAT，自动启用中继转发"
+                    } else {
+                        "缺少 UDP 公网映射候选，自动启用中继转发"
+                    }
+                    .to_string();
+
+                    state
+                        .metrics
+                        .total_relay_fallbacks
+                        .fetch_add(1, Ordering::Relaxed);
+                    state.push_event(
+                        "info",
+                        "relay",
+                        format!(
+                            "分配中继通道: {} → {} ({})",
+                            client_display, host_name, reason
+                        ),
+                    );
+
+                    let host_msg = ServerSignal::RelayReady {
+                        session_token: session_token.clone(),
+                        role: "host".to_string(),
+                        peer_device_id: my_id.clone(),
+                        peer_name: client_display,
+                        relay_port,
+                        reason: reason.clone(),
+                    };
+                    let client_msg = ServerSignal::RelayReady {
+                        session_token: session_token.clone(),
+                        role: "client".to_string(),
+                        peer_device_id: host_id.clone(),
+                        peer_name: host_name,
+                        relay_port,
+                        reason,
+                    };
+
+                    if host_tx.send(host_msg).is_err() {
+                        state.relay_rooms.remove(&session_token);
+                        let _ = tx.send(ServerSignal::ConnectError {
+                            target_device_id: host_id,
+                            error: "目标设备信令通道已断开".to_string(),
+                        });
+                        continue;
+                    }
+                    let _ = tx.send(client_msg);
+                }
+            }
+
+            ClientSignal::PunchResult {
+                session_token,
+                succeeded,
+            } => {
+                if succeeded {
+                    state
+                        .metrics
+                        .total_punch_successes
+                        .fetch_add(1, Ordering::Relaxed);
+                    let removed = state.relay_rooms.remove(&session_token);
+                    let desc = removed
+                        .map(|(_, r)| format!("{} ↔ {}", r.client_name, r.host_name))
+                        .unwrap_or_else(|| session_token[..session_token.len().min(8)].to_string());
+                    state.push_event(
+                        "success",
+                        "punch",
+                        format!("P2P UDP 打洞直连成功: {}", desc),
+                    );
+                } else {
+                    trigger_relay_fallback(&state, &session_token, "P2P 打洞超时，自动切换至中继转发");
+                }
+            }
+
+            ClientSignal::FallbackToRelay { session_token } => {
+                trigger_relay_fallback(&state, &session_token, "P2P 打洞未成功，切换至中继转发");
+            }
+        }
+    }
+
+    if let Some(dev_id) = registered_device_id {
+        if state
+            .peers
+            .remove_if(&dev_id, |_, p| p.conn_id == conn_id)
+            .is_some()
+        {
+            state.push_event("info", "peer", format!("设备 {} 已断开信令连接", dev_id));
+        }
+    }
+
+    drop(tx);
+    let _ = writer_task.await;
+    Ok(())
+}
+
+fn trigger_relay_fallback(state: &Arc<AppState>, session_token: &str, reason: &str) {
+    let room_info = state.relay_rooms.get_mut(session_token).and_then(|mut room| {
+        if room.relay_notified {
+            return None;
+        }
+        room.relay_notified = true;
+        Some((
+            room.host_device_id.clone(),
+            room.host_name.clone(),
+            room.client_device_id.clone(),
+            room.client_name.clone(),
+        ))
+    });
+
+    let Some((host_id, host_name, client_id, client_name)) = room_info else {
+        return;
+    };
+
+    state
+        .metrics
+        .total_relay_fallbacks
+        .fetch_add(1, Ordering::Relaxed);
+    state.push_event(
+        "warn",
+        "relay",
+        format!("打洞回退中继: {} → {} ({})", client_name, host_name, reason),
+    );
+    let relay_port = state.relay_port();
+
+    if let Some(host_peer) = state.peers.get(&host_id) {
+        let _ = host_peer.signal_tx.send(ServerSignal::RelayReady {
+            session_token: session_token.to_string(),
+            role: "host".to_string(),
+            peer_device_id: client_id.clone(),
+            peer_name: client_name,
+            relay_port,
+            reason: reason.to_string(),
+        });
+    }
+
+    if let Some(client_peer) = state.peers.get(&client_id) {
+        let _ = client_peer.signal_tx.send(ServerSignal::RelayReady {
+            session_token: session_token.to_string(),
+            role: "client".to_string(),
+            peer_device_id: host_id,
+            peer_name: host_name,
+            relay_port,
+            reason: reason.to_string(),
+        });
+    }
+}

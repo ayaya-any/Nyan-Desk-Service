@@ -1,0 +1,38 @@
+# Nyan-Desk-Service 配置示例
+# 可通过 `--config config.toml` 加载，也支持命令行参数或环境变量覆盖
+
+bind_addr = "0.0.0.0"
+
+# 信令 TCP 端口（设备注册、心跳、设备码解析、打洞协调）
+signal_port = 19528
+
+# 双端口 UDP STUN / Reflexive 地址与 NAT 类型探测
+stun_primary_port = 19528
+stun_secondary_port = 19529
+
+# 高性能 TCP 中继转发端口（零拷贝双向透传加密流）
+relay_port = 19530
+
+# M3 Web 管理后台 & 健康检查/统计 HTTP 绑定地址（设为 "0" 禁用）
+metrics_bind = "127.0.0.1:19531"
+
+# 可选客户端服务访问密钥（留空表示开放访问；配置后桌面客户端需填入相同 Access Key）
+access_key = ""
+
+# 可选 Web 管理后台管理员令牌（留空表示本地免登录；公网暴露管理后台时务必配置）
+admin_token = ""
+
+# 最大并发中继会话数（支持在 Web 后台实时热更新）
+max_relay_sessions = 256
+
+# 空闲中继会话超时（秒）
+relay_idle_timeout_secs = 120
+
+# 单条中继会话最大带宽限制（MB/s，0 表示不限速，支持热更新）
+relay_max_mbps_per_session = 0
+
+# 设备心跳超时（秒）
+peer_ttl_secs = 45
+
+# 打洞阶段默认超时（毫秒），超时后自动通知客户端回退至中继转发
+punch_timeout_ms = 2800

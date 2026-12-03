@@ -1,0 +1,26 @@
+[package]
+name = "nyan-desk-service"
+version = "1.1.0"
+edition = "2021"
+description = "High-performance Relay, NAT Hole-Punching Rendezvous & M3 Admin Service for Nyan-Desk"
+
+[dependencies]
+anyhow = "1.0"
+axum = "0.8"
+bytes = "1.11"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+dashmap = "6.1"
+hex = "0.4"
+mime_guess = "2.0"
+rand = "0.9"
+rust-embed = "8.14"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tokio = { version = "1.40", features = ["full"] }
+tokio-stream = "0.1"
+toml = "0.9"
+tower-http = { version = "0.6", features = ["cors"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
