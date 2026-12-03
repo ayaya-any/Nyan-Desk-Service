@@ -816,3 +816,154 @@ async fn test_admin_live_relay_kick_and_runtime_config_hot_reload() {
 
     svc.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_ipv6_global_p2p_priority_even_under_symmetric_nat() {
+    let svc = start_service(test_config("")).await.unwrap();
+
+    let mut host_sig = TcpStream::connect(svc.signal_addr).await.unwrap();
+    let mut client_sig = TcpStream::connect(svc.signal_addr).await.unwrap();
+
+    // Both peers report Symmetric IPv4 NAT, BUT both have global unicast IPv6 (2000::/3)!
+    send_signal(
+        &mut host_sig,
+        &ClientSignal::Register {
+            device_id: "811111111".into(),
+            host_name: "IPv6Host".into(),
+            host_enabled: true,
+            tcp_listen_port: 19527,
+            local_ips: vec!["192.168.1.10".into(), "240e:390:1234::10".into()],
+            udp_local_port: 51001,
+            public_udp_addr: Some("1.2.3.4:51001".into()),
+            nat_type: NatType::Symmetric,
+            access_key_hash: None,
+        },
+    )
+    .await;
+    let _ = recv_signal(&mut host_sig).await;
+
+    send_signal(
+        &mut client_sig,
+        &ClientSignal::Register {
+            device_id: "822222222".into(),
+            host_name: "IPv6Client".into(),
+            host_enabled: false,
+            tcp_listen_port: 0,
+            local_ips: vec!["10.0.0.20".into(), "240e:390:5678::20".into()],
+            udp_local_port: 51002,
+            public_udp_addr: Some("5.6.7.8:51002".into()),
+            nat_type: NatType::Symmetric,
+            access_key_hash: None,
+        },
+    )
+    .await;
+    let _ = recv_signal(&mut client_sig).await;
+
+    send_signal(
+        &mut client_sig,
+        &ClientSignal::ConnectRequest {
+            target_device_id: "811111111".into(),
+            client_name: "IPv6Client".into(),
+            local_ips: vec!["10.0.0.20".into(), "240e:390:5678::20".into()],
+            udp_local_port: 51002,
+            public_udp_addr: Some("5.6.7.8:51002".into()),
+            nat_type: NatType::Symmetric,
+            prefer_p2p: true,
+        },
+    )
+    .await;
+
+    // Must prioritize P2P PunchCoordinate with bracketed IPv6 FIRST!
+    match recv_signal(&mut client_sig).await {
+        ServerSignal::PunchCoordinate {
+            peer_local_udp_addrs,
+            ..
+        } => {
+            assert_eq!(
+                peer_local_udp_addrs.first().map(String::as_str),
+                Some("[240e:390:1234::10]:51001")
+            );
+            assert!(peer_local_udp_addrs.contains(&"192.168.1.10:51001".to_string()));
+        }
+        other => panic!("Expected PunchCoordinate with IPv6 first, got {other:?}"),
+    }
+
+    match recv_signal(&mut host_sig).await {
+        ServerSignal::PunchCoordinate {
+            peer_local_udp_addrs,
+            ..
+        } => {
+            assert_eq!(
+                peer_local_udp_addrs.first().map(String::as_str),
+                Some("[240e:390:5678::20]:51002")
+            );
+        }
+        other => panic!("Expected PunchCoordinate for host, got {other:?}"),
+    }
+
+    svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_tls_self_signed_signaling_and_https_admin() {
+    let mut cfg = test_config("");
+    cfg.tls_self_signed = true;
+    let svc = start_service(cfg).await.unwrap();
+    assert!(svc.tls_fingerprint.as_ref().is_some_and(|s| s.len() > 20));
+    let cert_der = svc.tls_cert_der.clone().expect("self-signed cert DER");
+
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store
+        .add(rustls::pki_types::CertificateDer::from(cert_der))
+        .unwrap();
+    let client_cfg = rustls::ClientConfig::builder()
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(client_cfg));
+    let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+
+    // 1. Signaling over TLS 1.3
+    let raw_sig = TcpStream::connect(svc.signal_addr).await.unwrap();
+    let mut tls_sig = connector.connect(server_name.clone(), raw_sig).await.unwrap();
+    let reg_body = serde_json::to_vec(&ClientSignal::Register {
+        device_id: "901902903".into(),
+        host_name: "TlsClient".into(),
+        host_enabled: false,
+        tcp_listen_port: 0,
+        local_ips: vec!["127.0.0.1".into()],
+        udp_local_port: 0,
+        public_udp_addr: None,
+        nat_type: NatType::Unknown,
+        access_key_hash: None,
+    })
+    .unwrap();
+    tls_sig
+        .write_all(&(reg_body.len() as u32).to_be_bytes())
+        .await
+        .unwrap();
+    tls_sig.write_all(&reg_body).await.unwrap();
+    tls_sig.flush().await.unwrap();
+
+    let mut len_buf = [0u8; 4];
+    tls_sig.read_exact(&mut len_buf).await.unwrap();
+    let mut ack_buf = vec![0u8; u32::from_be_bytes(len_buf) as usize];
+    tls_sig.read_exact(&mut ack_buf).await.unwrap();
+    let ack: ServerSignal = serde_json::from_slice(&ack_buf).unwrap();
+    assert!(matches!(ack, ServerSignal::RegisterAck { ok: true, .. }));
+
+    // 2. Admin Console HTTPS /api/admin/overview
+    let raw_admin = TcpStream::connect(svc.metrics_addr.unwrap()).await.unwrap();
+    let mut tls_admin = connector.connect(server_name, raw_admin).await.unwrap();
+    tls_admin
+        .write_all(b"GET /api/admin/overview HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    tls_admin.flush().await.unwrap();
+    let mut raw_resp = Vec::new();
+    tls_admin.read_to_end(&mut raw_resp).await.unwrap();
+    let resp_str = String::from_utf8_lossy(&raw_resp);
+    assert!(resp_str.contains("200 OK"), "resp={resp_str}");
+    assert!(resp_str.contains("\"tls_enabled\":true"));
+
+    svc.shutdown().await;
+}

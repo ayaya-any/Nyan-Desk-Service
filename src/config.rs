@@ -8,18 +8,18 @@ use std::path::PathBuf;
 #[command(
     name = "nyan-desk-service",
     version,
-    about = "Nyan-Desk Relay, NAT Hole-Punching & Material 3 Admin Service"
+    about = "Nyan-Desk Relay, IPv6/IPv4 NAT Hole-Punching, TLS 1.3 & Material 3 Admin Service"
 )]
 pub struct CliArgs {
     /// Path to optional TOML config file
     #[arg(short, long, env = "NYAN_CONFIG")]
     pub config: Option<PathBuf>,
 
-    /// Bind IP address (default: 0.0.0.0)
+    /// Bind IP address (default: 0.0.0.0; use :: for IPv6/dual-stack)
     #[arg(long, env = "NYAN_BIND_ADDR")]
     pub bind_addr: Option<IpAddr>,
 
-    /// Signaling TCP port (default: 19528)
+    /// Signaling TCP/TLS port (default: 19528)
     #[arg(long, env = "NYAN_SIGNAL_PORT")]
     pub signal_port: Option<u16>,
 
@@ -35,7 +35,7 @@ pub struct CliArgs {
     #[arg(long, env = "NYAN_RELAY_PORT")]
     pub relay_port: Option<u16>,
 
-    /// HTTP Admin UI & Metrics bind address (default: 127.0.0.1:19531, set to 0 to disable)
+    /// HTTP/HTTPS Admin UI & Metrics bind address (default: 127.0.0.1:19531, set to 0 to disable)
     #[arg(long, env = "NYAN_METRICS_BIND")]
     pub metrics_bind: Option<String>,
 
@@ -46,6 +46,18 @@ pub struct CliArgs {
     /// Optional Admin Dashboard bearer token (empty = no login required on local console)
     #[arg(long, env = "NYAN_ADMIN_TOKEN")]
     pub admin_token: Option<String>,
+
+    /// Optional PEM certificate file to enable TLS 1.3 on Signaling (19528) and Admin Console (19531)
+    #[arg(long, env = "NYAN_TLS_CERT")]
+    pub tls_cert: Option<String>,
+
+    /// Optional PEM private key file matching --tls-cert
+    #[arg(long, env = "NYAN_TLS_KEY")]
+    pub tls_key: Option<String>,
+
+    /// Auto-generate a self-signed TLS 1.3 certificate when no PEM files are provided
+    #[arg(long, env = "NYAN_TLS_SELF_SIGNED", default_value_t = false)]
+    pub tls_self_signed: bool,
 
     /// Log level filter (e.g. info, debug)
     #[arg(long, env = "RUST_LOG", default_value = "info")]
@@ -63,6 +75,9 @@ pub struct ServerConfig {
     pub metrics_bind: String,
     pub access_key: String,
     pub admin_token: String,
+    pub tls_cert: String,
+    pub tls_key: String,
+    pub tls_self_signed: bool,
     pub max_relay_sessions: usize,
     pub relay_idle_timeout_secs: u64,
     pub relay_max_mbps_per_session: u32,
@@ -81,6 +96,9 @@ impl Default for ServerConfig {
             metrics_bind: "127.0.0.1:19531".to_string(),
             access_key: String::new(),
             admin_token: String::new(),
+            tls_cert: String::new(),
+            tls_key: String::new(),
+            tls_self_signed: false,
             max_relay_sessions: 256,
             relay_idle_timeout_secs: 120,
             relay_max_mbps_per_session: 0,
@@ -124,6 +142,15 @@ impl ServerConfig {
         }
         if let Some(v) = &args.admin_token {
             cfg.admin_token = v.clone();
+        }
+        if let Some(v) = &args.tls_cert {
+            cfg.tls_cert = v.clone();
+        }
+        if let Some(v) = &args.tls_key {
+            cfg.tls_key = v.clone();
+        }
+        if args.tls_self_signed {
+            cfg.tls_self_signed = true;
         }
 
         Ok(cfg)

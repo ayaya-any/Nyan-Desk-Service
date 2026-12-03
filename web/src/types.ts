@@ -26,6 +26,8 @@ export interface ServerEndpointsInfo {
   relay_max_mbps_per_session: number;
   access_key_enabled: boolean;
   admin_auth_enabled: boolean;
+  tls_enabled?: boolean;
+  tls_cert_fingerprint?: string;
 }
 
 export interface NatBreakdown {

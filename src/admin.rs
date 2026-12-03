@@ -12,10 +12,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
+use tokio_rustls::TlsAcceptor;
 use tokio_stream::wrappers::IntervalStream;
 use tokio_stream::StreamExt;
 use tower_http::cors::{Any, CorsLayer};
-use tracing::info;
+use tracing::{debug, info, warn};
 
 #[derive(Embed)]
 #[folder = "web/dist"]
@@ -133,20 +134,66 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 pub async fn run_admin_server(
     listener: TcpListener,
     state: Arc<AppState>,
+    tls: Option<TlsAcceptor>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let addr = listener.local_addr().ok();
-    info!(?addr, "HTTP Admin Console (M3) & Metrics server started");
+    info!(?addr, tls_enabled = tls.is_some(), "Admin Console (M3) & Metrics server started");
 
     let app = build_router(state);
-    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
-        let _ = shutdown.wait_for(|v| *v).await;
-    });
+    if let Some(acceptor) = tls {
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                }
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok((stream, peer_addr)) => {
+                            let acc = acceptor.clone();
+                            let router = app.clone();
+                            tokio::spawn(async move {
+                                match acc.accept(stream).await {
+                                    Ok(tls_stream) => {
+                                        let io = hyper_util::rt::TokioIo::new(tls_stream);
+                                        let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                                            let mut r = router.clone();
+                                            async move {
+                                                tower::Service::call(&mut r, req).await
+                                            }
+                                        });
+                                        if let Err(err) = hyper::server::conn::http1::Builder::new()
+                                            .serve_connection(io, svc)
+                                            .await
+                                        {
+                                            debug!(%peer_addr, error = %err, "HTTPS Admin connection error");
+                                        }
+                                    }
+                                    Err(err) => {
+                                        debug!(%peer_addr, error = %err, "HTTPS Admin TLS handshake failed");
+                                    }
+                                }
+                            });
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "HTTPS Admin accept error");
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+            let _ = shutdown.wait_for(|v| *v).await;
+        });
 
-    if let Err(err) = server.await {
-        tracing::warn!(error = %err, "HTTP Admin server exited with error");
+        if let Err(err) = server.await {
+            tracing::warn!(error = %err, "HTTP Admin server exited with error");
+        }
     }
-    info!("HTTP Admin Console server stopped");
+    info!("Admin Console server stopped");
 }
 
 async fn handle_health() -> impl IntoResponse {

@@ -4,22 +4,24 @@ use crate::protocol::{
 use crate::state::{AppState, PeerRecord, RelayRoom};
 use anyhow::{bail, Result};
 use chrono::Utc;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
+use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
 pub async fn run_signal_server(
     listener: TcpListener,
     state: Arc<AppState>,
+    tls: Option<TlsAcceptor>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let addr = listener.local_addr().ok();
-    info!(?addr, "TCP Signaling / Rendezvous server started");
+    info!(?addr, tls_enabled = tls.is_some(), "Signaling / Rendezvous server started");
 
     loop {
         tokio::select! {
@@ -33,8 +35,20 @@ pub async fn run_signal_server(
                     Ok((stream, peer_addr)) => {
                         let _ = stream.set_nodelay(true);
                         let st = Arc::clone(&state);
+                        let acceptor = tls.clone();
                         tokio::spawn(async move {
-                            if let Err(err) = handle_signal_client(stream, peer_addr, st).await {
+                            let res = if let Some(acc) = acceptor {
+                                match acc.accept(stream).await {
+                                    Ok(tls_stream) => handle_signal_client(tls_stream, peer_addr, st).await,
+                                    Err(err) => {
+                                        debug!(%peer_addr, error = %err, "Signaling TLS handshake failed");
+                                        Ok(())
+                                    }
+                                }
+                            } else {
+                                handle_signal_client(stream, peer_addr, st).await
+                            };
+                            if let Err(err) = res {
                                 debug!(%peer_addr, error = %err, "Signaling client closed");
                             }
                         });
@@ -47,7 +61,7 @@ pub async fn run_signal_server(
         }
     }
 
-    info!("TCP Signaling server stopped");
+    info!("Signaling server stopped");
 }
 
 async fn read_signal_frame<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Option<ClientSignal>> {
@@ -83,34 +97,63 @@ fn normalize_device_id(raw: &str) -> String {
     raw.chars().filter(|c| c.is_ascii_alphanumeric()).collect()
 }
 
+fn is_global_ipv6(ip_str: &str) -> bool {
+    let clean = ip_str.trim().trim_start_matches('[').trim_end_matches(']');
+    match clean.parse::<IpAddr>() {
+        Ok(IpAddr::V6(v6)) => {
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+                return false;
+            }
+            let seg0 = v6.segments()[0];
+            // Global unicast IPv6: 2000::/3 (excludes link-local fe80::/10, ULA fc00::/7, IPv4-mapped ::ffff:)
+            (seg0 & 0xE000) == 0x2000
+        }
+        _ => false,
+    }
+}
+
+fn format_endpoint(ip_str: &str, port: u16) -> String {
+    let clean = ip_str.trim().trim_start_matches('[').trim_end_matches(']');
+    if clean.contains(':') {
+        format!("[{clean}]:{port}")
+    } else {
+        format!("{clean}:{port}")
+    }
+}
+
 fn format_udp_candidates(ips: &[String], port: u16) -> Vec<String> {
     if port == 0 {
         return Vec::new();
     }
-    ips.iter()
-        .filter(|ip| !ip.is_empty())
-        .map(|ip| format!("{ip}:{port}"))
-        .collect()
+    // Prioritize global unicast IPv6 candidates first (direct NAT-free P2P!), then IPv4
+    let mut v6 = Vec::new();
+    let mut v4 = Vec::new();
+    for ip in ips.iter().filter(|s| !s.trim().is_empty()) {
+        if is_global_ipv6(ip) {
+            v6.push(format_endpoint(ip, port));
+        } else if !ip.contains(':') {
+            v4.push(format_endpoint(ip, port));
+        }
+    }
+    v6.extend(v4);
+    v6
 }
 
 fn format_tcp_candidates(ips: &[String], port: u16) -> Vec<String> {
-    if port == 0 {
-        return Vec::new();
-    }
-    ips.iter()
-        .filter(|ip| !ip.is_empty())
-        .map(|ip| format!("{ip}:{port}"))
-        .collect()
+    format_udp_candidates(ips, port)
 }
 
-async fn handle_signal_client(
-    stream: TcpStream,
+async fn handle_signal_client<S>(
+    stream: S,
     peer_addr: SocketAddr,
     state: Arc<AppState>,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let observed_ip = peer_addr.ip().to_string();
     let conn_id = state.next_connection_id();
-    let (mut reader, mut writer) = stream.into_split();
+    let (mut reader, mut writer) = tokio::io::split(stream);
     let (tx, mut rx) = mpsc::unbounded_channel::<ServerSignal>();
     let (kick_tx, mut kick_rx) = watch::channel(false);
 
@@ -394,10 +437,25 @@ async fn handle_signal_client(
 
                 let both_symmetric =
                     host_nat == NatType::Symmetric && client_nat == NatType::Symmetric;
+                let host_has_v6 = host_local_ips.iter().any(|ip| is_global_ipv6(ip))
+                    || host_public_udp
+                        .as_deref()
+                        .map(|s| s.starts_with('['))
+                        .unwrap_or(false);
+                let client_has_v6 = client_local_ips.iter().any(|ip| is_global_ipv6(ip))
+                    || client_public_udp
+                        .as_deref()
+                        .map(|s| s.starts_with('['))
+                        .unwrap_or(false);
+                let both_global_ipv6 = host_has_v6 && client_has_v6 && host_udp_port > 0 && client_udp_port > 0;
+
                 let has_udp_candidates = host_public_udp.is_some()
                     || !format_udp_candidates(&host_local_ips, host_udp_port).is_empty();
                 let client_has_udp = client_public_udp.is_some() || client_udp_port > 0;
-                let try_p2p = prefer_p2p && !both_symmetric && has_udp_candidates && client_has_udp;
+                let try_p2p = prefer_p2p
+                    && (!both_symmetric || both_global_ipv6)
+                    && has_udp_candidates
+                    && client_has_udp;
 
                 state.relay_rooms.insert(
                     session_token.clone(),

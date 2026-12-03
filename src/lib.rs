@@ -5,6 +5,7 @@ pub mod relay;
 pub mod signal;
 pub mod state;
 pub mod stun;
+pub mod tls;
 
 use anyhow::{Context, Result};
 use config::ServerConfig;
@@ -24,6 +25,8 @@ pub struct RunningService {
     pub stun_secondary_addr: Option<SocketAddr>,
     pub relay_addr: SocketAddr,
     pub metrics_addr: Option<SocketAddr>,
+    pub tls_fingerprint: Option<String>,
+    pub tls_cert_der: Option<Vec<u8>>,
     pub state: Arc<AppState>,
     shutdown_tx: watch::Sender<bool>,
     handles: Vec<JoinHandle<()>>,
@@ -39,7 +42,17 @@ impl RunningService {
 }
 
 pub async fn start_service(config: ServerConfig) -> Result<RunningService> {
+    let tls_ctx = tls::build_tls_context(&config)?;
     let state = AppState::new(config.clone());
+    if let Some(ref ctx) = tls_ctx {
+        *state.tls_fingerprint.write().unwrap() = ctx.fingerprint_sha256.clone();
+        state.push_event(
+            "success",
+            "security",
+            format!("已启用 TLS 1.3 传输加密（指纹 {}）", &ctx.fingerprint_sha256[..23]),
+        );
+    }
+
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut handles = Vec::new();
 
@@ -89,27 +102,28 @@ pub async fn start_service(config: ServerConfig) -> Result<RunningService> {
         None
     };
 
-    // 3. Bind Signaling TCP listener
+    // 3. Bind Signaling TCP/TLS listener
     let signal_listener = TcpListener::bind(config.signal_addr())
         .await
-        .with_context(|| format!("Failed to bind signaling TCP port on {}", config.signal_addr()))?;
+        .with_context(|| format!("Failed to bind signaling port on {}", config.signal_addr()))?;
     let signal_addr = signal_listener.local_addr()?;
     state
         .actual_signal_port
         .store(signal_addr.port() as u64, Ordering::Relaxed);
 
-    // 4. Optional HTTP Admin Console (M3) & Metrics listener
+    // 4. Optional HTTP/HTTPS Admin Console (M3) & Metrics listener
     let metrics_addr =
         if !config.metrics_bind.trim().is_empty() && config.metrics_bind.trim() != "0" {
             let m_listener = TcpListener::bind(config.metrics_bind.trim())
                 .await
                 .with_context(|| {
-                    format!("Failed to bind admin/metrics HTTP on {}", config.metrics_bind)
+                    format!("Failed to bind admin/metrics on {}", config.metrics_bind)
                 })?;
             let m_addr = m_listener.local_addr()?;
             handles.push(tokio::spawn(admin::run_admin_server(
                 m_listener,
                 Arc::clone(&state),
+                tls_ctx.as_ref().map(|c| c.admin_acceptor.clone()),
                 shutdown_rx.clone(),
             )));
             Some(m_addr)
@@ -126,6 +140,7 @@ pub async fn start_service(config: ServerConfig) -> Result<RunningService> {
     handles.push(tokio::spawn(signal::run_signal_server(
         signal_listener,
         Arc::clone(&state),
+        tls_ctx.as_ref().map(|c| c.signal_acceptor.clone()),
         shutdown_rx.clone(),
     )));
     handles.push(tokio::spawn(relay::run_relay_server(
@@ -142,7 +157,7 @@ pub async fn start_service(config: ServerConfig) -> Result<RunningService> {
     let mut sample_rx = shutdown_rx.clone();
     handles.push(tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(2));
-        ticker.tick().await; // skip immediate tick
+        ticker.tick().await;
         loop {
             tokio::select! {
                 _ = sample_rx.changed() => {
@@ -182,10 +197,15 @@ pub async fn start_service(config: ServerConfig) -> Result<RunningService> {
         ?stun_secondary_addr,
         %relay_addr,
         ?metrics_addr,
+        tls_enabled = tls_ctx.is_some(),
         "Nyan-Desk-Service is online"
     );
+    if let Some(ref ctx) = tls_ctx {
+        info!(fingerprint = %ctx.fingerprint_sha256, "TLS 1.3 enabled for Signaling & Admin Console");
+    }
     if let Some(m) = metrics_addr {
-        info!("Material 3 Admin Console ready at http://{}", m);
+        let scheme = if tls_ctx.is_some() { "https" } else { "http" };
+        info!("Material 3 Admin Console ready at {}://{}", scheme, m);
     }
 
     Ok(RunningService {
@@ -194,6 +214,8 @@ pub async fn start_service(config: ServerConfig) -> Result<RunningService> {
         stun_secondary_addr,
         relay_addr,
         metrics_addr,
+        tls_fingerprint: tls_ctx.as_ref().map(|c| c.fingerprint_sha256.clone()),
+        tls_cert_der: tls_ctx.map(|c| c.cert_der),
         state,
         shutdown_tx,
         handles,

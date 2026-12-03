@@ -258,6 +258,13 @@ export function OverviewPage({ data, onNavigate }: OverviewPageProps) {
               <ShieldCheck size={13} />
               {server.admin_auth_enabled ? '管理令牌已启用' : '后台免令牌'}
             </span>
+            <span
+              className={`m3-pill ${server.tls_enabled ? 'success' : ''}`}
+              title={server.tls_cert_fingerprint || '未启用 TLS'}
+            >
+              <Lock size={13} />
+              {server.tls_enabled ? 'TLS 1.3 已启用' : '明文信令'}
+            </span>
             {stats.total_rejected_auths > 0 && (
               <span className="m3-pill error">拦截异常鉴权 {stats.total_rejected_auths}</span>
             )}

@@ -170,6 +170,8 @@ pub struct ServerEndpointsInfo {
     pub relay_max_mbps_per_session: u32,
     pub access_key_enabled: bool,
     pub admin_auth_enabled: bool,
+    pub tls_enabled: bool,
+    pub tls_cert_fingerprint: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -209,6 +211,7 @@ pub struct AppState {
     pub actual_relay_port: AtomicU64,
     pub actual_stun_primary_port: AtomicU64,
     pub actual_stun_secondary_port: AtomicU64,
+    pub tls_fingerprint: RwLock<String>,
     history: RwLock<VecDeque<TimeSeriesPoint>>,
     events: RwLock<VecDeque<AuditEvent>>,
     last_sample_bytes: AtomicU64,
@@ -246,6 +249,7 @@ impl AppState {
             actual_relay_port: AtomicU64::new(relay_port),
             actual_stun_primary_port: AtomicU64::new(stun_p),
             actual_stun_secondary_port: AtomicU64::new(stun_s),
+            tls_fingerprint: RwLock::new(String::new()),
             history: RwLock::new(VecDeque::with_capacity(MAX_HISTORY_POINTS)),
             events: RwLock::new(VecDeque::with_capacity(MAX_AUDIT_EVENTS)),
             last_sample_bytes: AtomicU64::new(0),
@@ -510,6 +514,8 @@ impl AppState {
                 relay_max_mbps_per_session: rt.relay_max_mbps_per_session,
                 access_key_enabled: !rt.access_key.is_empty(),
                 admin_auth_enabled: !self.config.admin_token.is_empty(),
+                tls_enabled: !self.tls_fingerprint.read().unwrap().is_empty(),
+                tls_cert_fingerprint: self.tls_fingerprint.read().unwrap().clone(),
             },
             nat_breakdown: nat,
             history: self.history_points(),
