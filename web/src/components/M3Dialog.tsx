@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { KeyRound, ShieldAlert } from 'lucide-react';
+import { ShieldAlert } from 'lucide-react';
 
 interface ConfirmDialogProps {
   open: boolean;
@@ -92,8 +92,14 @@ export function LoginDialog({ onLogin }: LoginDialogProps) {
     <div className="m3-dialog-backdrop" role="dialog" aria-modal="true">
       <form className="m3-dialog" onSubmit={handleSubmit}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
-          <div className="m3-brand-icon">
-            <KeyRound size={22} />
+          <div className="m3-brand-icon m3-brand-icon--mascot">
+            <img
+              src="/nyan-service-logo.png"
+              alt="Nyan-Desk Service"
+              className="m3-brand-logo-img"
+              width={44}
+              height={44}
+            />
           </div>
           <div>
             <h2 className="m3-dialog-title">管理员身份验证</h2>

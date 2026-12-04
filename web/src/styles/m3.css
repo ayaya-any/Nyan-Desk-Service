@@ -346,6 +346,20 @@ select {
   flex-shrink: 0;
 }
 
+.m3-brand-icon--mascot {
+  background: transparent;
+  border-radius: 0;
+  overflow: visible;
+}
+
+.m3-brand-logo-img {
+  width: 44px;
+  height: 44px;
+  object-fit: contain;
+  display: block;
+  filter: drop-shadow(0 2px 5px rgba(15, 23, 42, 0.14));
+}
+
 .m3-brand-title {
   font-size: 16px;
   font-weight: 700;

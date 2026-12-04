@@ -7,7 +7,6 @@ import {
   Network,
   Palette,
   RefreshCw,
-  Server,
   Shield,
   Sliders,
   Sun,
@@ -235,8 +234,14 @@ export function App() {
       {/* Desktop M3 Navigation Drawer */}
       <aside className="m3-nav-drawer" aria-label="主导航">
         <div className="m3-brand">
-          <div className="m3-brand-icon">
-            <Server size={22} />
+          <div className="m3-brand-icon m3-brand-icon--mascot">
+            <img
+              src="/nyan-service-logo.png"
+              alt="Nyan-Desk Service"
+              className="m3-brand-logo-img"
+              width={44}
+              height={44}
+            />
           </div>
           <div>
             <div className="m3-brand-title">Nyan-Desk Service</div>
@@ -402,9 +407,13 @@ export function App() {
           {!overview ? (
             <div className="m3-card">
               <div className="m3-empty">
-                <div className="m3-empty-icon">
-                  <Server size={26} />
-                </div>
+                <img
+                  src="/nyan-service-logo.png"
+                  alt="Nyan-Desk Service"
+                  width={56}
+                  height={56}
+                  style={{ objectFit: 'contain', filter: 'drop-shadow(0 4px 10px rgba(15, 23, 42, 0.16))' }}
+                />
                 <div style={{ fontWeight: 600 }}>
                   {needsLogin ? '等待管理员验证…' : '正在连接 Nyan-Desk-Service 遥测接口…'}
                 </div>
