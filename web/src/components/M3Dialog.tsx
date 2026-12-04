@@ -97,8 +97,8 @@ export function LoginDialog({ onLogin }: LoginDialogProps) {
               src="/nyan-service-logo.png"
               alt="Nyan-Desk Service"
               className="m3-brand-logo-img"
-              width={44}
-              height={44}
+              width={50}
+              height={50}
             />
           </div>
           <div>

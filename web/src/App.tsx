@@ -239,8 +239,8 @@ export function App() {
               src="/nyan-service-logo.png"
               alt="Nyan-Desk Service"
               className="m3-brand-logo-img"
-              width={44}
-              height={44}
+              width={50}
+              height={50}
             />
           </div>
           <div>
@@ -410,8 +410,8 @@ export function App() {
                 <img
                   src="/nyan-service-logo.png"
                   alt="Nyan-Desk Service"
-                  width={56}
-                  height={56}
+                  width={68}
+                  height={68}
                   style={{ objectFit: 'contain', filter: 'drop-shadow(0 4px 10px rgba(15, 23, 42, 0.16))' }}
                 />
                 <div style={{ fontWeight: 600 }}>

@@ -347,14 +347,16 @@ select {
 }
 
 .m3-brand-icon--mascot {
+  width: 50px;
+  height: 50px;
   background: transparent;
   border-radius: 0;
   overflow: visible;
 }
 
 .m3-brand-logo-img {
-  width: 44px;
-  height: 44px;
+  width: 50px;
+  height: 50px;
   object-fit: contain;
   display: block;
   filter: drop-shadow(0 2px 5px rgba(15, 23, 42, 0.14));
