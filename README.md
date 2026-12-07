@@ -87,3 +87,18 @@ npm run start -- --config ./config.toml --database ./data/nyan-desk.db --metrics
 # 4. 构建生产级单文件服务
 npm run build
 ```
+
+## 自动发布（GitHub Actions）
+
+项目已配置 [.github/workflows/release.yml](.github/workflows/release.yml)，推送形如 `v*` 的 Git Tag（如 `v0.1.0`）时会自动构建内嵌 M3 前端的跨平台单文件发布包并发布至 GitHub Releases：
+
+- `linux-x86_64`（`.tar.gz`）
+- `linux-aarch64`（`.tar.gz`）
+- `windows-x86_64`（`.zip`）
+- `macos-arm64`（`.tar.gz`）
+- `SHA256SUMS.txt`
+
+```powershell
+git tag v0.1.0
+git push origin v0.1.0
+```

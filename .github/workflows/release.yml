@@ -1,0 +1,228 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_override:
+        description: '测试打包版本号（仅 workflow_dispatch 时用于命名，不创建 Release，例如 v0.1.0）'
+        required: false
+        default: 'v0.1.0'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-web:
+    name: Build Embedded M3 Web Console
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.meta.outputs.tag }}
+      release_version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${{ github.event.inputs.tag_override }}"
+            TAG="${TAG:-v0.1.0}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved tag=${TAG}, version=${VERSION}"
+
+      - name: Verify Cargo.toml version matches release tag
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          CARGO_VER="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          TAG_VER="${{ steps.meta.outputs.version }}"
+          TAG_BASE="${TAG_VER%%-*}"
+          if [[ "${CARGO_VER}" != "${TAG_VER}" && "${CARGO_VER}" != "${TAG_BASE}" ]]; then
+            echo "::warning::Cargo.toml version (${CARGO_VER}) differs from tag (${TAG_VER}); continuing with Cargo.toml version."
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install web dependencies & build dist
+        run: |
+          npm --prefix web ci
+          npm run build:web
+
+      - name: Upload web/dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  build-binary:
+    name: Build (${{ matrix.label }})
+    needs: build-web
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            bin_ext: ''
+            run_tests: true
+            cross_arm64: false
+          - label: linux-aarch64
+            os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+            bin_ext: ''
+            run_tests: false
+            cross_arm64: true
+          - label: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            bin_ext: '.exe'
+            run_tests: false
+            cross_arm64: false
+          - label: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            bin_ext: ''
+            run_tests: false
+            cross_arm64: false
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download embedded web/dist
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Install ARM64 Linux cross toolchain
+        if: matrix.cross_arm64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Run Rust integration tests
+        if: matrix.run_tests
+        run: cargo test --test integration_tests
+
+      - name: Build release binary
+        env:
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package tar.gz archive (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.build-web.outputs.release_tag }}"
+          PKG_NAME="nyan-desk-service-${TAG}-${{ matrix.label }}"
+          STAGE="dist/${PKG_NAME}"
+          mkdir -p "${STAGE}"
+          cp "target/${{ matrix.target }}/release/nyan-desk-service" "${STAGE}/"
+          chmod +x "${STAGE}/nyan-desk-service"
+          cp config.example.toml README.md "${STAGE}/"
+          mkdir -p release-assets
+          tar -C dist -czf "release-assets/${PKG_NAME}.tar.gz" "${PKG_NAME}"
+
+      - name: Package zip archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "${{ needs.build-web.outputs.release_tag }}"
+          $pkgName = "nyan-desk-service-$tag-${{ matrix.label }}"
+          $stage = "dist/$pkgName"
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/nyan-desk-service.exe" "$stage/"
+          Copy-Item "config.example.toml", "README.md" "$stage/"
+          New-Item -ItemType Directory -Path "release-assets" -Force | Out-Null
+          Compress-Archive -Path $stage -DestinationPath "release-assets/$pkgName.zip" -Force
+
+      - name: Upload packaged release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: asset-${{ matrix.label }}
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-web, build-binary]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: asset-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Nyan-Desk-Service ${{ needs.build-web.outputs.release_tag }}
+          prerelease: ${{ contains(needs.build-web.outputs.release_tag, '-') }}
+          generate_release_notes: true
+          body: |
+            ## Nyan-Desk-Service ${{ needs.build-web.outputs.release_tag }}
+
+            内置 Material Design 3 管理控制台（独立登录页）与 SQLite 3 (WAL) 数据库的单文件服务端发布包。
+
+            ### 产物说明
+            - `linux-x86_64` / `linux-aarch64` / `macos-arm64`：`.tar.gz`（含单文件可执行程序、`config.example.toml`、`README.md`）
+            - `windows-x86_64`：`.zip`（含 `nyan-desk-service.exe`、`config.example.toml`、`README.md`）
+            - `SHA256SUMS.txt`：所有发布包 SHA-256 校验值
+
+            首次运行程序时若当前目录无 `config.toml`，将自动生成默认配置文件与 `nyan-desk.db` SQLite 数据库。
+          files: |
+            release-assets/*

@@ -1,6 +1,6 @@
 [package]
 name = "nyan-desk-service"
-version = "1.2.0"
+version = "0.1.0"
 edition = "2021"
 description = "High-performance Relay, IPv6/IPv4 NAT Hole-Punching Rendezvous, TLS 1.3 & M3 Admin Service for Nyan-Desk"
 
