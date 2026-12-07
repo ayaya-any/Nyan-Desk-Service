@@ -1,6 +1,6 @@
 use crate::accounts::{AccountRole, AccountStore, AccountsSummary};
 use crate::config::ServerConfig;
-use crate::protocol::{NatType, ServerSignal};
+use crate::protocol::{AccountPeerItem, NatType, ServerSignal};
 use anyhow::Result;
 use chrono::Utc;
 use dashmap::{DashMap, DashSet};
@@ -48,6 +48,8 @@ pub struct RelayRoom {
     pub client_name: String,
     pub client_account_id: Option<String>,
     pub client_username: Option<String>,
+    pub same_account: bool,
+    pub account_auth_token: Option<String>,
     pub created_at: Instant,
     pub created_at_ms: i64,
     pub relay_notified: bool,
@@ -336,6 +338,70 @@ impl AppState {
         hex::encode(bytes)
     }
 
+    pub fn generate_account_auth_token() -> String {
+        let mut bytes = [0u8; 32];
+        rand::fill(&mut bytes);
+        hex::encode(bytes)
+    }
+
+    pub fn list_account_peer_items(
+        &self,
+        account_id: &str,
+        exclude_device_id: Option<&str>,
+    ) -> Vec<AccountPeerItem> {
+        let mut out: Vec<AccountPeerItem> = self
+            .peers
+            .iter()
+            .filter(|e| {
+                let p = e.value();
+                p.owner_account_id.as_deref() == Some(account_id)
+                    && exclude_device_id.map(|ex| p.device_id != ex).unwrap_or(true)
+            })
+            .map(|e| {
+                let p = e.value();
+                AccountPeerItem {
+                    device_id: p.device_id.clone(),
+                    host_name: p.host_name.clone(),
+                    host_enabled: p.host_enabled,
+                    nat_type: p.nat_type,
+                    observed_ip: p.observed_ip.clone(),
+                    tcp_listen_port: p.tcp_listen_port,
+                    connected_at_ms: p.connected_at_ms,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.host_enabled
+                .cmp(&a.host_enabled)
+                .then_with(|| b.connected_at_ms.cmp(&a.connected_at_ms))
+                .then_with(|| a.device_id.cmp(&b.device_id))
+        });
+        out
+    }
+
+    pub fn broadcast_account_peers(&self, account_id: &str, exclude_recipient: Option<&str>) {
+        let all_items = self.list_account_peer_items(account_id, None);
+        let recipients: Vec<(String, mpsc::UnboundedSender<ServerSignal>)> = self
+            .peers
+            .iter()
+            .filter(|e| {
+                let p = e.value();
+                p.owner_account_id.as_deref() == Some(account_id)
+                    && exclude_recipient.map(|ex| p.device_id != ex).unwrap_or(true)
+            })
+            .map(|e| (e.value().device_id.clone(), e.value().signal_tx.clone()))
+            .collect();
+
+        for (dev_id, tx) in recipients {
+            let peers: Vec<AccountPeerItem> = all_items
+                .iter()
+                .filter(|item| item.device_id != dev_id)
+                .cloned()
+                .collect();
+            let _ = tx.send(ServerSignal::AccountPeersUpdated { peers });
+        }
+    }
+
     pub fn is_blocked(&self, device_id: &str, ip: &str) -> bool {
         self.blocked_devices.contains(device_id) || self.blocked_ips.contains(ip)
     }
@@ -346,12 +412,16 @@ impl AppState {
 
     pub fn kick_peer_with_actor(&self, device_id: &str, actor: &str) -> bool {
         if let Some((_, rec)) = self.peers.remove(device_id) {
+            let owner_account_id = rec.owner_account_id.clone();
             let _ = rec.kick_tx.send(true);
             self.push_event(
                 "warn",
                 "security",
                 format!("{}强制踢出在线设备 {} ({})", actor, device_id, rec.host_name),
             );
+            if let Some(aid) = owner_account_id {
+                self.broadcast_account_peers(&aid, None);
+            }
             true
         } else {
             false
@@ -732,12 +802,19 @@ impl AppState {
             .filter(|entry| now.duration_since(entry.last_seen) > peer_ttl)
             .map(|entry| entry.key().clone())
             .collect();
+        let mut affected_accounts = std::collections::HashSet::new();
         for id in expired_peers {
             debug!(device_id = %id, "Removing expired peer due to heartbeat timeout");
             if let Some((_, rec)) = self.peers.remove(&id) {
+                if let Some(aid) = rec.owner_account_id {
+                    affected_accounts.insert(aid);
+                }
                 let _ = rec.kick_tx.send(true);
                 self.push_event("warn", "peer", format!("设备 {} 心跳超时已离线", id));
             }
+        }
+        for aid in affected_accounts {
+            self.broadcast_account_peers(&aid, None);
         }
 
         let expired_rooms: Vec<String> = self

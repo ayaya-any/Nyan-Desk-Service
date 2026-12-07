@@ -231,15 +231,18 @@ where
                             acc.username.clone(),
                             acc.display_name.clone(),
                         ));
+                        let mut prev_account_id: Option<String> = None;
                         if let Some(ref dev_id) = registered_device_id {
                             if let Some(mut peer) = state.peers.get_mut(dev_id) {
                                 if peer.conn_id == conn_id {
+                                    prev_account_id = peer.owner_account_id.clone();
                                     peer.owner_account_id = Some(acc.id.clone());
                                     peer.owner_username = Some(acc.username.clone());
                                     peer.owner_display_name = Some(acc.display_name.clone());
                                 }
                             }
                         }
+                        let new_account_id = acc.id.clone();
                         let _ = tx.send(ServerSignal::AccountLoginAck {
                             ok: true,
                             error: None,
@@ -249,6 +252,14 @@ where
                             display_name: Some(acc.display_name),
                             role: Some(acc.role),
                         });
+                        if registered_device_id.is_some() {
+                            if let Some(prev_aid) = prev_account_id {
+                                if prev_aid != new_account_id {
+                                    state.broadcast_account_peers(&prev_aid, None);
+                                }
+                            }
+                            state.broadcast_account_peers(&new_account_id, None);
+                        }
                     }
                     Err(err) => {
                         state
@@ -282,17 +293,27 @@ where
                 if let Some(tok) = account_token {
                     state.accounts.revoke_session(&tok);
                 }
-                if let Some((_, uname, _)) = registered_account.take() {
+                let prev_aid = registered_account.take().map(|(aid, uname, _)| {
                     state.push_event(
                         "info",
                         "account",
                         format!("普通成员 {} 已退出客户端登录 · {}", uname, observed_ip),
                     );
-                }
+                    aid
+                });
+                let mut removed_aid = prev_aid;
                 if let Some(ref dev_id) = registered_device_id.take() {
-                    state.peers.remove_if(dev_id, |_, p| p.conn_id == conn_id);
+                    if let Some((_, rec)) = state.peers.remove_if(dev_id, |_, p| p.conn_id == conn_id)
+                    {
+                        if removed_aid.is_none() {
+                            removed_aid = rec.owner_account_id;
+                        }
+                    }
                 }
                 let _ = tx.send(ServerSignal::AccountLogoutAck { ok: true });
+                if let Some(aid) = removed_aid {
+                    state.broadcast_account_peers(&aid, None);
+                }
             }
 
             ClientSignal::Register {
@@ -328,6 +349,7 @@ where
                         account_invalid: false,
                         account_username: None,
                         account_display_name: None,
+                        account_peers: Vec::new(),
                     });
                     continue;
                 }
@@ -352,6 +374,7 @@ where
                         account_invalid: false,
                         account_username: None,
                         account_display_name: None,
+                        account_peers: Vec::new(),
                     });
                     continue;
                 };
@@ -376,6 +399,7 @@ where
                         account_invalid: true,
                         account_username: None,
                         account_display_name: None,
+                        account_peers: Vec::new(),
                     });
                     continue;
                 };
@@ -391,13 +415,21 @@ where
                         account_invalid: false,
                         account_username: None,
                         account_display_name: None,
+                        account_peers: Vec::new(),
                     });
                     continue;
                 }
 
+                let mut prev_account_ids = Vec::new();
                 if let Some(prev_id) = &registered_device_id {
                     if prev_id != &norm_id {
-                        state.peers.remove_if(prev_id, |_, p| p.conn_id == conn_id);
+                        if let Some((_, old_rec)) =
+                            state.peers.remove_if(prev_id, |_, p| p.conn_id == conn_id)
+                        {
+                            if let Some(aid) = old_rec.owner_account_id {
+                                prev_account_ids.push(aid);
+                            }
+                        }
                     }
                 }
 
@@ -407,6 +439,7 @@ where
                     host_name
                 };
 
+                let current_account_id = acc.id.clone();
                 registered_account = Some((
                     acc.id.clone(),
                     acc.username.clone(),
@@ -456,9 +489,17 @@ where
                         norm_id, display_name, owner_tag, observed_ip
                     ),
                 );
-                state.peers.insert(norm_id.clone(), rec);
-                registered_device_id = Some(norm_id);
+                if let Some(replaced) = state.peers.insert(norm_id.clone(), rec) {
+                    if let Some(aid) = replaced.owner_account_id {
+                        if aid != current_account_id {
+                            prev_account_ids.push(aid);
+                        }
+                    }
+                }
+                registered_device_id = Some(norm_id.clone());
 
+                let initial_account_peers =
+                    state.list_account_peer_items(&current_account_id, Some(&norm_id));
                 let _ = tx.send(ServerSignal::RegisterAck {
                     ok: true,
                     error: None,
@@ -469,7 +510,16 @@ where
                     account_invalid: false,
                     account_username: owner_username,
                     account_display_name: owner_display_name,
+                    account_peers: initial_account_peers,
                 });
+
+                for prev_aid in prev_account_ids {
+                    if prev_aid != current_account_id {
+                        state.broadcast_account_peers(&prev_aid, None);
+                    }
+                }
+                // Notify other online peers under the same account immediately
+                state.broadcast_account_peers(&current_account_id, Some(&norm_id));
             }
 
             ClientSignal::Heartbeat {
@@ -478,14 +528,22 @@ where
                 public_udp_addr,
                 nat_type,
             } => {
+                let mut changed_account: Option<(String, String)> = None;
                 if let Some(ref dev_id) = registered_device_id {
                     if let Some(mut peer) = state.peers.get_mut(dev_id) {
                         if peer.conn_id == conn_id {
+                            let status_changed =
+                                peer.host_enabled != host_enabled || peer.nat_type != nat_type;
                             peer.host_enabled = host_enabled;
                             peer.udp_local_port = udp_local_port;
                             peer.public_udp_addr = public_udp_addr;
                             peer.nat_type = nat_type;
                             peer.last_seen = Instant::now();
+                            if status_changed {
+                                if let Some(aid) = peer.owner_account_id.clone() {
+                                    changed_account = Some((aid, dev_id.clone()));
+                                }
+                            }
                         }
                     }
                 }
@@ -496,6 +554,19 @@ where
                 let _ = tx.send(ServerSignal::HeartbeatAck {
                     server_time_ms: now_ms,
                 });
+                if let Some((aid, dev_id)) = changed_account {
+                    state.broadcast_account_peers(&aid, Some(&dev_id));
+                }
+            }
+
+            ClientSignal::ListAccountPeers => {
+                let peers = match (&registered_account, &registered_device_id) {
+                    (Some((aid, _, _)), dev_opt) => {
+                        state.list_account_peer_items(aid, dev_opt.as_deref())
+                    }
+                    _ => Vec::new(),
+                };
+                let _ = tx.send(ServerSignal::AccountPeersUpdated { peers });
             }
 
             ClientSignal::QueryPeer { target_device_id } => {
@@ -618,6 +689,16 @@ where
                     None => (None, None),
                 };
 
+                let same_account = matches!(
+                    (&host_account_id, &client_account_id),
+                    (Some(h), Some(c)) if !h.is_empty() && h == c
+                );
+                let account_auth_token = if same_account {
+                    Some(AppState::generate_account_auth_token())
+                } else {
+                    None
+                };
+
                 state.relay_rooms.insert(
                     session_token.clone(),
                     RelayRoom {
@@ -630,6 +711,8 @@ where
                         client_name: client_display.clone(),
                         client_account_id,
                         client_username,
+                        same_account,
+                        account_auth_token: account_auth_token.clone(),
                         created_at: Instant::now(),
                         created_at_ms: Utc::now().timestamp_millis(),
                         relay_notified: !try_p2p,
@@ -637,6 +720,8 @@ where
                         waiting_client: None,
                     },
                 );
+
+                let same_account_tag = if same_account { " [同账号免密]" } else { "" };
 
                 if try_p2p {
                     state
@@ -647,8 +732,8 @@ where
                         "info",
                         "punch",
                         format!(
-                            "协调 P2P 打洞: {} ({}) → {} ({})",
-                            client_display, my_id, host_name, host_id
+                            "协调 P2P 打洞: {} ({}) → {} ({}){}",
+                            client_display, my_id, host_name, host_id, same_account_tag
                         ),
                     );
 
@@ -665,6 +750,8 @@ where
                         peer_local_tcp_addrs: Vec::new(),
                         punch_timeout_ms: rt.punch_timeout_ms,
                         relay_port,
+                        same_account,
+                        account_auth_token: account_auth_token.clone(),
                     };
 
                     let client_msg = ServerSignal::PunchCoordinate {
@@ -677,6 +764,8 @@ where
                         peer_local_tcp_addrs: format_tcp_candidates(&host_local_ips, host_tcp_port),
                         punch_timeout_ms: rt.punch_timeout_ms,
                         relay_port,
+                        same_account,
+                        account_auth_token,
                     };
 
                     if host_tx.send(host_msg).is_err() {
@@ -706,8 +795,8 @@ where
                         "info",
                         "relay",
                         format!(
-                            "分配中继通道: {} → {} ({})",
-                            client_display, host_name, reason
+                            "分配中继通道: {} → {} ({}){}",
+                            client_display, host_name, reason, same_account_tag
                         ),
                     );
 
@@ -718,6 +807,8 @@ where
                         peer_name: client_display,
                         relay_port,
                         reason: reason.clone(),
+                        same_account,
+                        account_auth_token: account_auth_token.clone(),
                     };
                     let client_msg = ServerSignal::RelayReady {
                         session_token: session_token.clone(),
@@ -726,6 +817,8 @@ where
                         peer_name: host_name,
                         relay_port,
                         reason,
+                        same_account,
+                        account_auth_token,
                     };
 
                     if host_tx.send(host_msg).is_err() {
@@ -770,12 +863,11 @@ where
     }
 
     if let Some(dev_id) = registered_device_id {
-        if state
-            .peers
-            .remove_if(&dev_id, |_, p| p.conn_id == conn_id)
-            .is_some()
-        {
+        if let Some((_, rec)) = state.peers.remove_if(&dev_id, |_, p| p.conn_id == conn_id) {
             state.push_event("info", "peer", format!("设备 {} 已断开信令连接", dev_id));
+            if let Some(aid) = rec.owner_account_id {
+                state.broadcast_account_peers(&aid, None);
+            }
         }
     }
 
@@ -795,10 +887,14 @@ fn trigger_relay_fallback(state: &Arc<AppState>, session_token: &str, reason: &s
             room.host_name.clone(),
             room.client_device_id.clone(),
             room.client_name.clone(),
+            room.same_account,
+            room.account_auth_token.clone(),
         ))
     });
 
-    let Some((host_id, host_name, client_id, client_name)) = room_info else {
+    let Some((host_id, host_name, client_id, client_name, same_account, account_auth_token)) =
+        room_info
+    else {
         return;
     };
 
@@ -821,6 +917,8 @@ fn trigger_relay_fallback(state: &Arc<AppState>, session_token: &str, reason: &s
             peer_name: client_name,
             relay_port,
             reason: reason.to_string(),
+            same_account,
+            account_auth_token: account_auth_token.clone(),
         });
     }
 
@@ -832,6 +930,8 @@ fn trigger_relay_fallback(state: &Arc<AppState>, session_token: &str, reason: &s
             peer_name: host_name,
             relay_port,
             reason: reason.to_string(),
+            same_account,
+            account_auth_token,
         });
     }
 }

@@ -48,6 +48,21 @@ impl RelayRole {
     }
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountPeerItem {
+    pub device_id: String,
+    pub host_name: String,
+    pub host_enabled: bool,
+    pub nat_type: NatType,
+    pub observed_ip: String,
+    pub tcp_listen_port: u16,
+    pub connected_at_ms: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StunProbeResponse {
     pub tx_id: u64,
@@ -89,6 +104,7 @@ pub enum ClientSignal {
     QueryPeer {
         target_device_id: String,
     },
+    ListAccountPeers,
     ConnectRequest {
         target_device_id: String,
         client_name: String,
@@ -124,6 +140,8 @@ pub enum ServerSignal {
         account_username: Option<String>,
         #[serde(default)]
         account_display_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        account_peers: Vec<AccountPeerItem>,
     },
     AccountLoginAck {
         ok: bool,
@@ -147,6 +165,9 @@ pub enum ServerSignal {
         host_name: Option<String>,
         nat_type: NatType,
     },
+    AccountPeersUpdated {
+        peers: Vec<AccountPeerItem>,
+    },
     ConnectError {
         target_device_id: String,
         error: String,
@@ -162,6 +183,10 @@ pub enum ServerSignal {
         peer_local_tcp_addrs: Vec<String>,
         punch_timeout_ms: u32,
         relay_port: u16,
+        #[serde(default, skip_serializing_if = "is_false")]
+        same_account: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_auth_token: Option<String>,
     },
     /// Direct instruction to connect to Relay TCP port with `session_token`
     RelayReady {
@@ -171,6 +196,10 @@ pub enum ServerSignal {
         peer_name: String,
         relay_port: u16,
         reason: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        same_account: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_auth_token: Option<String>,
     },
 }
 

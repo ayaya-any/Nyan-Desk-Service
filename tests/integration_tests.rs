@@ -1377,3 +1377,345 @@ async fn test_accounts_roles_client_login_and_rbac_isolation() {
     svc2.shutdown().await;
     let _ = std::fs::remove_file(&temp_file);
 }
+
+#[tokio::test]
+async fn test_account_peer_discovery_live_updates_and_isolation() {
+    let svc = start_service(test_config()).await.unwrap();
+    let tok_alice = issue_member_client_token(&svc, "peer_alice");
+    let tok_bob = issue_member_client_token(&svc, "peer_bob");
+
+    // 1. Alice Device A registers (host_enabled = true) -> account_peers is initially empty
+    let mut alice_a = TcpStream::connect(svc.signal_addr).await.unwrap();
+    send_signal(
+        &mut alice_a,
+        &ClientSignal::Register {
+            device_id: "601000001".into(),
+            host_name: "Alice-Desktop".into(),
+            host_enabled: true,
+            tcp_listen_port: 19527,
+            local_ips: vec!["127.0.0.1".into()],
+            udp_local_port: 51001,
+            public_udp_addr: Some("127.0.0.1:51001".into()),
+            nat_type: NatType::OpenOrCone,
+            account_token: Some(tok_alice.clone()),
+        },
+    )
+    .await;
+    match recv_signal(&mut alice_a).await {
+        ServerSignal::RegisterAck {
+            ok, account_peers, ..
+        } => {
+            assert!(ok);
+            assert!(account_peers.is_empty());
+        }
+        other => panic!("Unexpected: {other:?}"),
+    }
+
+    // 2. Alice Device B registers (host_enabled = false, e.g., Android controller)
+    let mut alice_b = TcpStream::connect(svc.signal_addr).await.unwrap();
+    send_signal(
+        &mut alice_b,
+        &ClientSignal::Register {
+            device_id: "601000002".into(),
+            host_name: "Alice-Phone".into(),
+            host_enabled: false,
+            tcp_listen_port: 0,
+            local_ips: vec!["127.0.0.1".into()],
+            udp_local_port: 51002,
+            public_udp_addr: None,
+            nat_type: NatType::Symmetric,
+            account_token: Some(tok_alice.clone()),
+        },
+    )
+    .await;
+    match recv_signal(&mut alice_b).await {
+        ServerSignal::RegisterAck {
+            ok, account_peers, ..
+        } => {
+            assert!(ok);
+            assert_eq!(account_peers.len(), 1);
+            assert_eq!(account_peers[0].device_id, "601000001");
+            assert_eq!(account_peers[0].host_name, "Alice-Desktop");
+            assert!(account_peers[0].host_enabled);
+        }
+        other => panic!("Unexpected: {other:?}"),
+    }
+
+    // Device A immediately receives live AccountPeersUpdated containing B (and never A itself)
+    match recv_signal(&mut alice_a).await {
+        ServerSignal::AccountPeersUpdated { peers } => {
+            assert_eq!(peers.len(), 1);
+            assert_eq!(peers[0].device_id, "601000002");
+            assert!(!peers[0].host_enabled);
+        }
+        other => panic!("Expected AccountPeersUpdated for Alice A, got {other:?}"),
+    }
+
+    // 3. Bob registers Device C under a different account -> must NOT leak to Alice!
+    let mut bob_c = TcpStream::connect(svc.signal_addr).await.unwrap();
+    send_signal(
+        &mut bob_c,
+        &ClientSignal::Register {
+            device_id: "602000001".into(),
+            host_name: "Bob-PC".into(),
+            host_enabled: true,
+            tcp_listen_port: 19527,
+            local_ips: vec!["127.0.0.1".into()],
+            udp_local_port: 51003,
+            public_udp_addr: None,
+            nat_type: NatType::OpenOrCone,
+            account_token: Some(tok_bob),
+        },
+    )
+    .await;
+    match recv_signal(&mut bob_c).await {
+        ServerSignal::RegisterAck {
+            ok, account_peers, ..
+        } => {
+            assert!(ok);
+            assert!(account_peers.is_empty(), "Bob must never see Alice's peers");
+        }
+        other => panic!("Unexpected: {other:?}"),
+    }
+
+    // Explicit ListAccountPeers by Alice B still only returns Alice A
+    send_signal(&mut alice_b, &ClientSignal::ListAccountPeers).await;
+    match recv_signal(&mut alice_b).await {
+        ServerSignal::AccountPeersUpdated { peers } => {
+            assert_eq!(peers.len(), 1);
+            assert_eq!(peers[0].device_id, "601000001");
+        }
+        other => panic!("Expected AccountPeersUpdated for ListAccountPeers, got {other:?}"),
+    }
+
+    // 4. Alice A toggles host_enabled=false via Heartbeat -> Alice B gets live push update
+    send_signal(
+        &mut alice_a,
+        &ClientSignal::Heartbeat {
+            host_enabled: false,
+            udp_local_port: 51001,
+            public_udp_addr: Some("127.0.0.1:51001".into()),
+            nat_type: NatType::OpenOrCone,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_signal(&mut alice_a).await,
+        ServerSignal::HeartbeatAck { .. }
+    ));
+    match recv_signal(&mut alice_b).await {
+        ServerSignal::AccountPeersUpdated { peers } => {
+            assert_eq!(peers.len(), 1);
+            assert_eq!(peers[0].device_id, "601000001");
+            assert!(!peers[0].host_enabled);
+        }
+        other => panic!("Expected live host_enabled push to Alice B, got {other:?}"),
+    }
+
+    // 5. Alice A disconnects -> Alice B gets empty peer list update
+    drop(alice_a);
+    match recv_signal(&mut alice_b).await {
+        ServerSignal::AccountPeersUpdated { peers } => {
+            assert!(peers.is_empty());
+        }
+        other => panic!("Expected empty AccountPeersUpdated on disconnect, got {other:?}"),
+    }
+
+    svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_same_account_connect_issues_auth_token_across_p2p_and_relay_fallback() {
+    let svc = start_service(test_config()).await.unwrap();
+    let tok_alice = issue_member_client_token(&svc, "direct_alice");
+    let tok_bob = issue_member_client_token(&svc, "direct_bob");
+
+    let mut alice_host = TcpStream::connect(svc.signal_addr).await.unwrap();
+    let mut alice_client = TcpStream::connect(svc.signal_addr).await.unwrap();
+    let mut bob_client = TcpStream::connect(svc.signal_addr).await.unwrap();
+
+    send_signal(
+        &mut alice_host,
+        &ClientSignal::Register {
+            device_id: "701000001".into(),
+            host_name: "Alice-Host".into(),
+            host_enabled: true,
+            tcp_listen_port: 19527,
+            local_ips: vec!["127.0.0.1".into()],
+            udp_local_port: 52001,
+            public_udp_addr: Some("127.0.0.1:52001".into()),
+            nat_type: NatType::OpenOrCone,
+            account_token: Some(tok_alice.clone()),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_signal(&mut alice_host).await,
+        ServerSignal::RegisterAck { ok: true, .. }
+    ));
+
+    send_signal(
+        &mut alice_client,
+        &ClientSignal::Register {
+            device_id: "701000002".into(),
+            host_name: "Alice-Client".into(),
+            host_enabled: false,
+            tcp_listen_port: 0,
+            local_ips: vec!["127.0.0.1".into()],
+            udp_local_port: 52002,
+            public_udp_addr: Some("127.0.0.1:52002".into()),
+            nat_type: NatType::OpenOrCone,
+            account_token: Some(tok_alice),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_signal(&mut alice_client).await,
+        ServerSignal::RegisterAck { ok: true, .. }
+    ));
+    // Drain Alice Host's AccountPeersUpdated push
+    assert!(matches!(
+        recv_signal(&mut alice_host).await,
+        ServerSignal::AccountPeersUpdated { .. }
+    ));
+
+    // 1. Same-account P2P connect -> both sides receive identical 64-hex account_auth_token
+    send_signal(
+        &mut alice_client,
+        &ClientSignal::ConnectRequest {
+            target_device_id: "701000001".into(),
+            client_name: "Alice-Client".into(),
+            local_ips: vec!["127.0.0.1".into()],
+            udp_local_port: 52002,
+            public_udp_addr: Some("127.0.0.1:52002".into()),
+            nat_type: NatType::OpenOrCone,
+            prefer_p2p: true,
+        },
+    )
+    .await;
+
+    let (sess_tok, host_auth_tok) = match recv_signal(&mut alice_host).await {
+        ServerSignal::PunchCoordinate {
+            session_token,
+            same_account,
+            account_auth_token,
+            ..
+        } => {
+            assert!(same_account);
+            let tok = account_auth_token.expect("host should receive same-account auth token");
+            assert_eq!(tok.len(), 64);
+            (session_token, tok)
+        }
+        other => panic!("Expected PunchCoordinate for host, got {other:?}"),
+    };
+
+    match recv_signal(&mut alice_client).await {
+        ServerSignal::PunchCoordinate {
+            session_token,
+            same_account,
+            account_auth_token,
+            ..
+        } => {
+            assert_eq!(session_token, sess_tok);
+            assert!(same_account);
+            assert_eq!(account_auth_token.as_deref(), Some(host_auth_tok.as_str()));
+        }
+        other => panic!("Expected PunchCoordinate for client, got {other:?}"),
+    }
+
+    // 2. Relay fallback MUST preserve same_account & account_auth_token on both sides
+    send_signal(
+        &mut alice_client,
+        &ClientSignal::FallbackToRelay {
+            session_token: sess_tok.clone(),
+        },
+    )
+    .await;
+
+    match recv_signal(&mut alice_host).await {
+        ServerSignal::RelayReady {
+            session_token,
+            same_account,
+            account_auth_token,
+            ..
+        } => {
+            assert_eq!(session_token, sess_tok);
+            assert!(same_account);
+            assert_eq!(account_auth_token.as_deref(), Some(host_auth_tok.as_str()));
+        }
+        other => panic!("Expected RelayReady fallback for host, got {other:?}"),
+    }
+    match recv_signal(&mut alice_client).await {
+        ServerSignal::RelayReady {
+            session_token,
+            same_account,
+            account_auth_token,
+            ..
+        } => {
+            assert_eq!(session_token, sess_tok);
+            assert!(same_account);
+            assert_eq!(account_auth_token.as_deref(), Some(host_auth_tok.as_str()));
+        }
+        other => panic!("Expected RelayReady fallback for client, got {other:?}"),
+    }
+
+    // 3. Cross-account connect (Bob -> Alice Host) MUST NOT receive same_account or auth token
+    send_signal(
+        &mut bob_client,
+        &ClientSignal::Register {
+            device_id: "702000001".into(),
+            host_name: "Bob-Client".into(),
+            host_enabled: false,
+            tcp_listen_port: 0,
+            local_ips: vec!["127.0.0.1".into()],
+            udp_local_port: 52003,
+            public_udp_addr: Some("127.0.0.1:52003".into()),
+            nat_type: NatType::Symmetric,
+            account_token: Some(tok_bob),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_signal(&mut bob_client).await,
+        ServerSignal::RegisterAck { ok: true, .. }
+    ));
+
+    send_signal(
+        &mut bob_client,
+        &ClientSignal::ConnectRequest {
+            target_device_id: "701000001".into(),
+            client_name: "Bob-Client".into(),
+            local_ips: vec!["127.0.0.1".into()],
+            udp_local_port: 52003,
+            public_udp_addr: Some("127.0.0.1:52003".into()),
+            nat_type: NatType::Symmetric,
+            prefer_p2p: false,
+        },
+    )
+    .await;
+
+    match recv_signal(&mut alice_host).await {
+        ServerSignal::RelayReady {
+            same_account,
+            account_auth_token,
+            ..
+        } => {
+            assert!(!same_account);
+            assert!(account_auth_token.is_none());
+        }
+        other => panic!("Expected RelayReady for cross-account host, got {other:?}"),
+    }
+    match recv_signal(&mut bob_client).await {
+        ServerSignal::RelayReady {
+            same_account,
+            account_auth_token,
+            ..
+        } => {
+            assert!(!same_account);
+            assert!(account_auth_token.is_none());
+        }
+        other => panic!("Expected RelayReady for cross-account client, got {other:?}"),
+    }
+
+    svc.shutdown().await;
+}
