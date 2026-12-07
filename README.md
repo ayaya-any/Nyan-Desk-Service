@@ -5,7 +5,7 @@
 ## 核心能力
 
 - **设备注册与信令中心（TCP `19528`）**
-  - 管理 9 位设备码在线状态与心跳保活，支持可选 `Access Key`（SHA-256 常量时间校验）与运行期动态 ACL 封禁（按设备码 / 来源 IP）。
+  - 管理 9 位设备码在线状态与心跳保活，连接中继服务器强制要求普通成员账号登录，并支持运行期动态 ACL 封禁（按设备码 / 来源 IP）。
   - 收到主控端连接请求后，自动根据双方 NAT 类型（Cone vs Symmetric）决定直走 **P2P UDP 打洞** 还是 **TCP 中继转发**。
 - **双端口 UDP STUN / Reflexive 地址探测（UDP `19528` + `19529`）**
   - 返回客户端公网映射 `IP:Port`，客户端通过同套接字探测双端口即可区分 Cone NAT（可打洞）与 Symmetric NAT（需中继）。
@@ -23,7 +23,7 @@
     2. **在线设备**：实时搜索与 NAT 筛选、设备码一键复制、强制踢下线、一键封禁设备码或 IP。
     3. **中继与配对**：活跃中继通道双向实时流量监控与强制断开、待配对房间状态监控。
     4. **安全与日志**：200 条结构化实时审计事件流（SSE 1.5s 推送）与 ACL 黑名单管理。
-    5. **参数热配置**：无需重启服务端，在线热更新并发上限、单会话带宽限速、空闲超时、设备 TTL、打洞超时与接入密钥。
+    5. **参数热配置**：无需重启服务端，在线热更新并发上限、单会话带宽限速、空闲超时、设备 TTL 与打洞超时。
   - **接口清单**：
     - `GET /`：Material Design 3 管理控制台（SPA）
     - `GET /health`、`GET /stats`：健康探针与 JSON 指标快照
@@ -65,8 +65,8 @@ npm run setup
 # 2. 启动全栈开发模式（前端 http://localhost:5173 + 后端 http://127.0.0.1:19531）
 npm run dev
 
-# 3. 带参数透传启动开发模式（支持 --admin-token、--access-key、--metrics-bind 等全部服务端参数）
-npm run dev -- --admin-token "dev-secret" --metrics-bind "127.0.0.1:19600"
+# 3. 带参数透传启动开发模式（支持 --admin-username、--admin-password、--metrics-bind 等全部服务端参数）
+npm run dev -- --admin-username "admin" --admin-password "dev-secret" --metrics-bind "127.0.0.1:19600"
 
 # 4. 运行静态检查与全量集成测试
 npm run check
@@ -74,5 +74,5 @@ npm test
 
 # 5. 构建并运行生产级单文件服务
 npm run build
-npm run start -- --access-key "my-client-key" --admin-token "my-admin-token"
+npm run start -- --admin-username "admin" --admin-password "my-admin-password"
 ```

@@ -170,8 +170,7 @@ export function OverviewPage({ data, user, onNavigate }: OverviewPageProps) {
                   传输安全策略
                 </div>
                 <div style={{ fontSize: 14, fontWeight: 700, marginTop: 4 }}>
-                  {server.tls_enabled ? 'TLS 1.3 加密' : '标准信令'} ·{' '}
-                  {server.require_account_auth ? '强制账号登录' : '支持账号绑定'}
+                  {server.tls_enabled ? 'TLS 1.3 加密' : '标准信令'} · 必须登录普通成员账号
                 </div>
               </div>
             </div>
@@ -454,9 +453,9 @@ export function OverviewPage({ data, user, onNavigate }: OverviewPageProps) {
 
           {/* Security Quick Status */}
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 'auto' }}>
-            <span className={`m3-pill ${server.require_account_auth ? 'success' : 'primary'}`}>
+            <span className="m3-pill success">
               <Users size={13} />
-              {server.require_account_auth ? '客户端强制账号登录' : '客户端可选账号登录'}
+              客户端强制成员登录
             </span>
             {accounts_summary && (
               <button
@@ -469,10 +468,6 @@ export function OverviewPage({ data, user, onNavigate }: OverviewPageProps) {
                 普通成员 {accounts_summary.member_enabled}/{accounts_summary.member_total}
               </button>
             )}
-            <span className={`m3-pill ${server.access_key_enabled ? 'success' : 'warning'}`}>
-              <Lock size={13} />
-              {server.access_key_enabled ? '已启用接入密钥' : '未设接入密钥'}
-            </span>
             <span className={`m3-pill ${server.admin_auth_enabled ? 'primary' : ''}`}>
               <ShieldCheck size={13} />
               {server.accounts_initialized ? '账号体系已启用' : server.admin_auth_enabled ? '管理令牌已启用' : '后台免令牌'}

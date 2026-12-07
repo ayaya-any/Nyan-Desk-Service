@@ -1,6 +1,5 @@
 use crate::accounts::AccountRole;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 /// Maximum signaling JSON frame size (256 KB safety limit)
 pub const MAX_SIGNAL_FRAME_LEN: usize = 256 * 1024;
@@ -70,15 +69,12 @@ pub enum ClientSignal {
         udp_local_port: u16,
         public_udp_addr: Option<String>,
         nat_type: NatType,
-        access_key_hash: Option<String>,
         #[serde(default)]
         account_token: Option<String>,
     },
     AccountLogin {
         username: String,
         password: String,
-        #[serde(default)]
-        access_key_hash: Option<String>,
     },
     AccountLogout {
         #[serde(default)]
@@ -122,8 +118,6 @@ pub enum ServerSignal {
         relay_port: u16,
         stun_primary_port: u16,
         stun_secondary_port: u16,
-        #[serde(default)]
-        account_auth_required: bool,
         #[serde(default)]
         account_invalid: bool,
         #[serde(default)]
@@ -212,33 +206,4 @@ impl RelayHandshake {
         out[8..8 + copy_len].copy_from_slice(&bytes[..copy_len]);
         out
     }
-}
-
-pub fn hash_access_key(key: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"NyanDesk-Service-Key-v1:");
-    hasher.update(key.as_bytes());
-    hex::encode(hasher.finalize())
-}
-
-pub fn verify_access_key(expected_key: &str, provided_hash: Option<&str>) -> bool {
-    if expected_key.is_empty() {
-        return true;
-    }
-    let Some(provided) = provided_hash else {
-        return false;
-    };
-    let expected = hash_access_key(expected_key);
-    constant_time_eq(expected.as_bytes(), provided.as_bytes())
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }

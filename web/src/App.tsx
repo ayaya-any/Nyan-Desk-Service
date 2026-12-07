@@ -61,7 +61,7 @@ const ADMIN_NAV_META: Record<NavTab, { label: string; subtitle: string }> = {
   },
   settings: {
     label: '参数热配置',
-    subtitle: '在线调整账号认证策略、并发上限、带宽限速与接入密钥',
+    subtitle: '在线调整并发上限、带宽限速、设备 TTL 与打洞参数',
   },
   profile: {
     label: '个人账号',

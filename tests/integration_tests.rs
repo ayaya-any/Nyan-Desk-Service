@@ -1,14 +1,15 @@
+use nyan_desk_service::accounts::SessionScope;
 use nyan_desk_service::config::ServerConfig;
 use nyan_desk_service::protocol::{
-    hash_access_key, ClientSignal, NatType, RelayHandshake, RelayRole, ServerSignal,
-    StunProbeResponse, RELAY_RESPONSE_ERR_EXPIRED, RELAY_RESPONSE_OK, STUN_MAGIC,
+    ClientSignal, NatType, RelayHandshake, RelayRole, ServerSignal, StunProbeResponse,
+    RELAY_RESPONSE_ERR_EXPIRED, RELAY_RESPONSE_OK, STUN_MAGIC,
 };
-use nyan_desk_service::start_service;
+use nyan_desk_service::{start_service, RunningService};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
-fn test_config(access_key: &str) -> ServerConfig {
+fn test_config() -> ServerConfig {
     ServerConfig {
         bind_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
         signal_port: 0,
@@ -16,9 +17,17 @@ fn test_config(access_key: &str) -> ServerConfig {
         stun_secondary_port: 0,
         relay_port: 0,
         metrics_bind: "127.0.0.1:0".to_string(),
-        access_key: access_key.to_string(),
         ..ServerConfig::default()
     }
+}
+
+fn issue_member_client_token(svc: &RunningService, username: &str) -> String {
+    let acc = svc
+        .state
+        .accounts
+        .create_member(username, Some(username), "MemberPass123", true)
+        .unwrap();
+    svc.state.accounts.issue_session(&acc.id, SessionScope::Client)
 }
 
 async fn send_signal(stream: &mut TcpStream, msg: &ClientSignal) {
@@ -55,7 +64,7 @@ async fn stun_probe(sock: &UdpSocket, server: SocketAddr, tx_id: u64) -> StunPro
 
 #[tokio::test]
 async fn test_dual_port_stun_and_nat_detection() {
-    let svc = start_service(test_config("")).await.unwrap();
+    let svc = start_service(test_config()).await.unwrap();
     let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let local_port = sock.local_addr().unwrap().port();
 
@@ -73,11 +82,16 @@ async fn test_dual_port_stun_and_nat_detection() {
 }
 
 #[tokio::test]
-async fn test_access_key_and_peer_query() {
-    let svc = start_service(test_config("secret-nyan")).await.unwrap();
+async fn test_mandatory_member_login_and_peer_query() {
+    let svc = start_service(test_config()).await.unwrap();
+    svc.state
+        .accounts
+        .create_member("alice", Some("Alice"), "AlicePass123", true)
+        .unwrap();
+
     let mut s = TcpStream::connect(svc.signal_addr).await.unwrap();
 
-    // Wrong key rejected
+    // 1. Anonymous register without account_token MUST be rejected
     send_signal(
         &mut s,
         &ClientSignal::Register {
@@ -89,17 +103,71 @@ async fn test_access_key_and_peer_query() {
             udp_local_port: 50000,
             public_udp_addr: None,
             nat_type: NatType::OpenOrCone,
-            access_key_hash: Some(hash_access_key("wrong")),
             account_token: None,
         },
     )
     .await;
     match recv_signal(&mut s).await {
-        ServerSignal::RegisterAck { ok, .. } => assert!(!ok),
+        ServerSignal::RegisterAck {
+            ok,
+            error,
+            account_invalid,
+            ..
+        } => {
+            assert!(!ok);
+            assert!(!account_invalid);
+            assert!(error.unwrap_or_default().contains("登录"));
+        }
         other => panic!("Unexpected: {other:?}"),
     }
 
-    // Correct key accepted
+    // 2. Invalid token MUST be rejected with account_invalid = true
+    send_signal(
+        &mut s,
+        &ClientSignal::Register {
+            device_id: "123456789".into(),
+            host_name: "PC-A".into(),
+            host_enabled: true,
+            tcp_listen_port: 19527,
+            local_ips: vec!["127.0.0.1".into()],
+            udp_local_port: 50000,
+            public_udp_addr: None,
+            nat_type: NatType::OpenOrCone,
+            account_token: Some("invalid-token".into()),
+        },
+    )
+    .await;
+    match recv_signal(&mut s).await {
+        ServerSignal::RegisterAck {
+            ok,
+            account_invalid,
+            ..
+        } => {
+            assert!(!ok);
+            assert!(account_invalid);
+        }
+        other => panic!("Unexpected: {other:?}"),
+    }
+
+    // 3. Log in as member alice, then register and query peer
+    send_signal(
+        &mut s,
+        &ClientSignal::AccountLogin {
+            username: "alice".into(),
+            password: "AlicePass123".into(),
+        },
+    )
+    .await;
+    let tok = match recv_signal(&mut s).await {
+        ServerSignal::AccountLoginAck {
+            ok, session_token, ..
+        } => {
+            assert!(ok);
+            session_token.unwrap()
+        }
+        other => panic!("Unexpected: {other:?}"),
+    };
+
     send_signal(
         &mut s,
         &ClientSignal::Register {
@@ -111,15 +179,20 @@ async fn test_access_key_and_peer_query() {
             udp_local_port: 50000,
             public_udp_addr: None,
             nat_type: NatType::OpenOrCone,
-            access_key_hash: Some(hash_access_key("secret-nyan")),
-            account_token: None,
+            account_token: Some(tok),
         },
     )
     .await;
     match recv_signal(&mut s).await {
-        ServerSignal::RegisterAck { ok, relay_port, .. } => {
+        ServerSignal::RegisterAck {
+            ok,
+            relay_port,
+            account_username,
+            ..
+        } => {
             assert!(ok);
             assert_eq!(relay_port, svc.relay_addr.port());
+            assert_eq!(account_username.as_deref(), Some("alice"));
         }
         other => panic!("Unexpected: {other:?}"),
     }
@@ -150,7 +223,9 @@ async fn test_access_key_and_peer_query() {
 
 #[tokio::test]
 async fn test_p2p_hole_punch_coordination_and_udp_exchange() {
-    let svc = start_service(test_config("")).await.unwrap();
+    let svc = start_service(test_config()).await.unwrap();
+    let tok_host = issue_member_client_token(&svc, "p2p_host");
+    let tok_client = issue_member_client_token(&svc, "p2p_client");
 
     let host_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let client_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -172,8 +247,7 @@ async fn test_p2p_hole_punch_coordination_and_udp_exchange() {
             udp_local_port: host_udp.local_addr().unwrap().port(),
             public_udp_addr: Some(format!("{}:{}", host_stun.public_ip, host_stun.public_port)),
             nat_type: NatType::OpenOrCone,
-            access_key_hash: None,
-            account_token: None,
+            account_token: Some(tok_host),
         },
     )
     .await;
@@ -196,8 +270,7 @@ async fn test_p2p_hole_punch_coordination_and_udp_exchange() {
                 client_stun.public_ip, client_stun.public_port
             )),
             nat_type: NatType::OpenOrCone,
-            access_key_hash: None,
-            account_token: None,
+            account_token: Some(tok_client),
         },
     )
     .await;
@@ -286,7 +359,9 @@ async fn test_p2p_hole_punch_coordination_and_udp_exchange() {
 
 #[tokio::test]
 async fn test_relay_fallback_full_duplex_and_metrics_http() {
-    let svc = start_service(test_config("")).await.unwrap();
+    let svc = start_service(test_config()).await.unwrap();
+    let tok_h = issue_member_client_token(&svc, "sym_host");
+    let tok_c = issue_member_client_token(&svc, "sym_client");
 
     let mut host_sig = TcpStream::connect(svc.signal_addr).await.unwrap();
     let mut client_sig = TcpStream::connect(svc.signal_addr).await.unwrap();
@@ -303,12 +378,14 @@ async fn test_relay_fallback_full_duplex_and_metrics_http() {
             udp_local_port: 40001,
             public_udp_addr: Some("127.0.0.1:40001".into()),
             nat_type: NatType::Symmetric,
-            access_key_hash: None,
-            account_token: None,
+            account_token: Some(tok_h),
         },
     )
     .await;
-    let _ = recv_signal(&mut host_sig).await;
+    assert!(matches!(
+        recv_signal(&mut host_sig).await,
+        ServerSignal::RegisterAck { ok: true, .. }
+    ));
 
     send_signal(
         &mut client_sig,
@@ -321,12 +398,14 @@ async fn test_relay_fallback_full_duplex_and_metrics_http() {
             udp_local_port: 40002,
             public_udp_addr: Some("127.0.0.1:40002".into()),
             nat_type: NatType::Symmetric,
-            access_key_hash: None,
-            account_token: None,
+            account_token: Some(tok_c),
         },
     )
     .await;
-    let _ = recv_signal(&mut client_sig).await;
+    assert!(matches!(
+        recv_signal(&mut client_sig).await,
+        ServerSignal::RegisterAck { ok: true, .. }
+    ));
 
     send_signal(
         &mut client_sig,
@@ -487,7 +566,7 @@ async fn http_request(
 
 #[tokio::test]
 async fn test_admin_embedded_m3_spa_and_auth_token() {
-    let mut cfg = test_config("");
+    let mut cfg = test_config();
     cfg.admin_token = "super-secret-admin".to_string();
     let svc = start_service(cfg).await.unwrap();
     let addr = svc.metrics_addr.unwrap();
@@ -554,8 +633,9 @@ async fn test_admin_embedded_m3_spa_and_auth_token() {
 
 #[tokio::test]
 async fn test_admin_peer_kick_and_acl_block_unblock() {
-    let svc = start_service(test_config("")).await.unwrap();
+    let svc = start_service(test_config()).await.unwrap();
     let addr = svc.metrics_addr.unwrap();
+    let tok = issue_member_client_token(&svc, "acl_user");
 
     // Register a peer
     let mut peer_sig = TcpStream::connect(svc.signal_addr).await.unwrap();
@@ -570,8 +650,7 @@ async fn test_admin_peer_kick_and_acl_block_unblock() {
             udp_local_port: 41234,
             public_udp_addr: Some("127.0.0.1:41234".into()),
             nat_type: NatType::OpenOrCone,
-            access_key_hash: None,
-            account_token: None,
+            account_token: Some(tok.clone()),
         },
     )
     .await;
@@ -626,8 +705,7 @@ async fn test_admin_peer_kick_and_acl_block_unblock() {
             udp_local_port: 41234,
             public_udp_addr: None,
             nat_type: NatType::OpenOrCone,
-            access_key_hash: None,
-            account_token: None,
+            account_token: Some(tok.clone()),
         },
     )
     .await;
@@ -662,8 +740,7 @@ async fn test_admin_peer_kick_and_acl_block_unblock() {
             udp_local_port: 41234,
             public_udp_addr: None,
             nat_type: NatType::OpenOrCone,
-            access_key_hash: None,
-            account_token: None,
+            account_token: Some(tok),
         },
     )
     .await;
@@ -677,8 +754,10 @@ async fn test_admin_peer_kick_and_acl_block_unblock() {
 
 #[tokio::test]
 async fn test_admin_live_relay_kick_and_runtime_config_hot_reload() {
-    let svc = start_service(test_config("")).await.unwrap();
+    let svc = start_service(test_config()).await.unwrap();
     let addr = svc.metrics_addr.unwrap();
+    let tok_h = issue_member_client_token(&svc, "relay_host");
+    let tok_c = issue_member_client_token(&svc, "relay_client");
 
     // 1. Hot-reload runtime config via PUT /api/admin/config
     let (st_put, _, body_put) = http_request(
@@ -686,9 +765,7 @@ async fn test_admin_live_relay_kick_and_runtime_config_hot_reload() {
         "PUT",
         "/api/admin/config",
         None,
-        Some(
-            r#"{"max_relay_sessions":64,"relay_max_mbps_per_session":50,"punch_timeout_ms":4200,"access_key":"hot-key-2026"}"#,
-        ),
+        Some(r#"{"max_relay_sessions":64,"relay_max_mbps_per_session":50,"punch_timeout_ms":4200}"#),
     )
     .await;
     assert!(st_put.contains("200 OK"));
@@ -696,20 +773,6 @@ async fn test_admin_live_relay_kick_and_runtime_config_hot_reload() {
     assert_eq!(cfg_json["max_relay_sessions"], 64);
     assert_eq!(cfg_json["relay_max_mbps_per_session"], 50);
     assert_eq!(cfg_json["punch_timeout_ms"], 4200);
-    assert_eq!(cfg_json["access_key_set"], true);
-
-    // Clear access key back to open mode for relay bridge test
-    let (st_clear, _, body_clear) = http_request(
-        addr,
-        "PUT",
-        "/api/admin/config",
-        None,
-        Some(r#"{"access_key":""}"#),
-    )
-    .await;
-    assert!(st_clear.contains("200 OK"));
-    let cleared: serde_json::Value = serde_json::from_str(&body_clear).unwrap();
-    assert_eq!(cleared["access_key_set"], false);
 
     // 2. Establish an active relay bridge and force-kick it via Admin API
     let mut host_sig = TcpStream::connect(svc.signal_addr).await.unwrap();
@@ -726,12 +789,14 @@ async fn test_admin_live_relay_kick_and_runtime_config_hot_reload() {
             udp_local_port: 43001,
             public_udp_addr: Some("127.0.0.1:43001".into()),
             nat_type: NatType::Symmetric,
-            access_key_hash: None,
-            account_token: None,
+            account_token: Some(tok_h),
         },
     )
     .await;
-    let _ = recv_signal(&mut host_sig).await;
+    assert!(matches!(
+        recv_signal(&mut host_sig).await,
+        ServerSignal::RegisterAck { ok: true, .. }
+    ));
 
     send_signal(
         &mut client_sig,
@@ -744,12 +809,14 @@ async fn test_admin_live_relay_kick_and_runtime_config_hot_reload() {
             udp_local_port: 43002,
             public_udp_addr: Some("127.0.0.1:43002".into()),
             nat_type: NatType::Symmetric,
-            access_key_hash: None,
-            account_token: None,
+            account_token: Some(tok_c),
         },
     )
     .await;
-    let _ = recv_signal(&mut client_sig).await;
+    assert!(matches!(
+        recv_signal(&mut client_sig).await,
+        ServerSignal::RegisterAck { ok: true, .. }
+    ));
 
     send_signal(
         &mut client_sig,
@@ -830,7 +897,9 @@ async fn test_admin_live_relay_kick_and_runtime_config_hot_reload() {
 
 #[tokio::test]
 async fn test_ipv6_global_p2p_priority_even_under_symmetric_nat() {
-    let svc = start_service(test_config("")).await.unwrap();
+    let svc = start_service(test_config()).await.unwrap();
+    let tok_h = issue_member_client_token(&svc, "v6_host");
+    let tok_c = issue_member_client_token(&svc, "v6_client");
 
     let mut host_sig = TcpStream::connect(svc.signal_addr).await.unwrap();
     let mut client_sig = TcpStream::connect(svc.signal_addr).await.unwrap();
@@ -847,12 +916,14 @@ async fn test_ipv6_global_p2p_priority_even_under_symmetric_nat() {
             udp_local_port: 51001,
             public_udp_addr: Some("1.2.3.4:51001".into()),
             nat_type: NatType::Symmetric,
-            access_key_hash: None,
-            account_token: None,
+            account_token: Some(tok_h),
         },
     )
     .await;
-    let _ = recv_signal(&mut host_sig).await;
+    assert!(matches!(
+        recv_signal(&mut host_sig).await,
+        ServerSignal::RegisterAck { ok: true, .. }
+    ));
 
     send_signal(
         &mut client_sig,
@@ -865,12 +936,14 @@ async fn test_ipv6_global_p2p_priority_even_under_symmetric_nat() {
             udp_local_port: 51002,
             public_udp_addr: Some("5.6.7.8:51002".into()),
             nat_type: NatType::Symmetric,
-            access_key_hash: None,
-            account_token: None,
+            account_token: Some(tok_c),
         },
     )
     .await;
-    let _ = recv_signal(&mut client_sig).await;
+    assert!(matches!(
+        recv_signal(&mut client_sig).await,
+        ServerSignal::RegisterAck { ok: true, .. }
+    ));
 
     send_signal(
         &mut client_sig,
@@ -919,9 +992,10 @@ async fn test_ipv6_global_p2p_priority_even_under_symmetric_nat() {
 
 #[tokio::test]
 async fn test_tls_self_signed_signaling_and_https_admin() {
-    let mut cfg = test_config("");
+    let mut cfg = test_config();
     cfg.tls_self_signed = true;
     let svc = start_service(cfg).await.unwrap();
+    let tok = issue_member_client_token(&svc, "tls_member");
     assert!(svc.tls_fingerprint.as_ref().is_some_and(|s| s.len() > 20));
     let cert_der = svc.tls_cert_der.clone().expect("self-signed cert DER");
 
@@ -935,7 +1009,7 @@ async fn test_tls_self_signed_signaling_and_https_admin() {
     let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(client_cfg));
     let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
 
-    // 1. Signaling over TLS 1.3
+    // 1. Signaling over TLS 1.3 (authenticated member)
     let raw_sig = TcpStream::connect(svc.signal_addr).await.unwrap();
     let mut tls_sig = connector.connect(server_name.clone(), raw_sig).await.unwrap();
     let reg_body = serde_json::to_vec(&ClientSignal::Register {
@@ -947,8 +1021,7 @@ async fn test_tls_self_signed_signaling_and_https_admin() {
         udp_local_port: 0,
         public_udp_addr: None,
         nat_type: NatType::Unknown,
-        access_key_hash: None,
-        account_token: None,
+        account_token: Some(tok),
     })
     .unwrap();
     tls_sig
@@ -991,7 +1064,7 @@ async fn test_accounts_roles_client_login_and_rbac_isolation() {
             .unwrap()
             .as_nanos()
     ));
-    let mut cfg = test_config("");
+    let mut cfg = test_config();
     cfg.accounts_file = temp_file.to_string_lossy().into_owned();
     let svc = start_service(cfg.clone()).await.unwrap();
     let addr = svc.metrics_addr.unwrap();
@@ -1063,7 +1136,6 @@ async fn test_accounts_roles_client_login_and_rbac_isolation() {
         &ClientSignal::AccountLogin {
             username: "rootadmin".into(),
             password: "AdminPass123".into(),
-            access_key_hash: None,
         },
     )
     .await;
@@ -1075,19 +1147,7 @@ async fn test_accounts_roles_client_login_and_rbac_isolation() {
         other => panic!("Expected rejected AccountLoginAck for admin, got {other:?}"),
     }
 
-    // 5. Enable require_account_auth via hot config
-    let (st_cfg, _, body_cfg) = http_request(
-        addr,
-        "PUT",
-        "/api/admin/config",
-        Some(&admin_web_token),
-        Some(r#"{"require_account_auth":true}"#),
-    )
-    .await;
-    assert!(st_cfg.contains("200 OK"));
-    assert!(body_cfg.contains("\"require_account_auth\":true"));
-
-    // Anonymous registration must be rejected when require_account_auth = true
+    // 5. Anonymous registration is ALWAYS rejected (login is mandatory for relay)
     let mut anon_sig = TcpStream::connect(svc.signal_addr).await.unwrap();
     send_signal(
         &mut anon_sig,
@@ -1100,19 +1160,14 @@ async fn test_accounts_roles_client_login_and_rbac_isolation() {
             udp_local_port: 40100,
             public_udp_addr: None,
             nat_type: NatType::OpenOrCone,
-            access_key_hash: None,
             account_token: None,
         },
     )
     .await;
     match recv_signal(&mut anon_sig).await {
-        ServerSignal::RegisterAck {
-            ok,
-            account_auth_required,
-            ..
-        } => {
+        ServerSignal::RegisterAck { ok, error, .. } => {
             assert!(!ok);
-            assert!(account_auth_required);
+            assert!(error.unwrap_or_default().contains("登录"));
         }
         other => panic!("Expected RegisterAck failure for anon, got {other:?}"),
     }
@@ -1124,7 +1179,6 @@ async fn test_accounts_roles_client_login_and_rbac_isolation() {
         &ClientSignal::AccountLogin {
             username: "alice".into(),
             password: "AlicePass123".into(),
-            access_key_hash: None,
         },
     )
     .await;
@@ -1164,7 +1218,6 @@ async fn test_accounts_roles_client_login_and_rbac_isolation() {
             udp_local_port: 40200,
             public_udp_addr: None,
             nat_type: NatType::OpenOrCone,
-            access_key_hash: None,
             account_token: Some(alice_client_token.clone()),
         },
     )
@@ -1188,7 +1241,6 @@ async fn test_accounts_roles_client_login_and_rbac_isolation() {
         &ClientSignal::AccountLogin {
             username: "bob".into(),
             password: "BobPass123".into(),
-            access_key_hash: None,
         },
     )
     .await;
@@ -1212,7 +1264,6 @@ async fn test_accounts_roles_client_login_and_rbac_isolation() {
             udp_local_port: 40300,
             public_udp_addr: None,
             nat_type: NatType::OpenOrCone,
-            access_key_hash: None,
             account_token: Some(bob_client_token),
         },
     )

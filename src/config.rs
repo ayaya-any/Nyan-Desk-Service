@@ -39,10 +39,6 @@ pub struct CliArgs {
     #[arg(long, env = "NYAN_METRICS_BIND")]
     pub metrics_bind: Option<String>,
 
-    /// Optional shared access key required for desktop clients to register
-    #[arg(long, env = "NYAN_ACCESS_KEY")]
-    pub access_key: Option<String>,
-
     /// Optional Admin Dashboard bearer token (empty = no login required on local console)
     #[arg(long, env = "NYAN_ADMIN_TOKEN")]
     pub admin_token: Option<String>,
@@ -58,10 +54,6 @@ pub struct CliArgs {
     /// Initial Admin account password (optional; if omitted, first visit to Web Console opens setup wizard)
     #[arg(long, env = "NYAN_ADMIN_PASSWORD")]
     pub admin_password: Option<String>,
-
-    /// Require desktop/mobile clients to sign in with a Member account before registering
-    #[arg(long, env = "NYAN_REQUIRE_ACCOUNT_AUTH", default_value_t = false)]
-    pub require_account_auth: bool,
 
     /// Optional PEM certificate file to enable TLS 1.3 on Signaling (19528) and Admin Console (19531)
     #[arg(long, env = "NYAN_TLS_CERT")]
@@ -89,12 +81,10 @@ pub struct ServerConfig {
     pub stun_secondary_port: u16,
     pub relay_port: u16,
     pub metrics_bind: String,
-    pub access_key: String,
     pub admin_token: String,
     pub accounts_file: String,
     pub admin_username: String,
     pub admin_password: String,
-    pub require_account_auth: bool,
     pub tls_cert: String,
     pub tls_key: String,
     pub tls_self_signed: bool,
@@ -114,12 +104,10 @@ impl Default for ServerConfig {
             stun_secondary_port: 19529,
             relay_port: 19530,
             metrics_bind: "127.0.0.1:19531".to_string(),
-            access_key: String::new(),
             admin_token: String::new(),
             accounts_file: String::new(),
             admin_username: "admin".to_string(),
             admin_password: String::new(),
-            require_account_auth: false,
             tls_cert: String::new(),
             tls_key: String::new(),
             tls_self_signed: false,
@@ -161,9 +149,6 @@ impl ServerConfig {
         if let Some(v) = &args.metrics_bind {
             cfg.metrics_bind = v.clone();
         }
-        if let Some(v) = &args.access_key {
-            cfg.access_key = v.clone();
-        }
         if let Some(v) = &args.admin_token {
             cfg.admin_token = v.clone();
         }
@@ -175,9 +160,6 @@ impl ServerConfig {
         }
         if let Some(v) = &args.admin_password {
             cfg.admin_password = v.clone();
-        }
-        if args.require_account_auth {
-            cfg.require_account_auth = true;
         }
         if let Some(v) = &args.tls_cert {
             cfg.tls_cert = v.clone();

@@ -76,8 +76,6 @@ pub struct ActiveRelayRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeConfig {
-    pub access_key: String,
-    pub require_account_auth: bool,
     pub max_relay_sessions: usize,
     pub relay_idle_timeout_secs: u64,
     pub relay_max_mbps_per_session: u32,
@@ -194,8 +192,6 @@ pub struct ServerEndpointsInfo {
     pub relay_port: u16,
     pub max_relay_sessions: usize,
     pub relay_max_mbps_per_session: u32,
-    pub access_key_enabled: bool,
-    pub require_account_auth: bool,
     pub accounts_initialized: bool,
     pub admin_auth_enabled: bool,
     pub tls_enabled: bool,
@@ -268,8 +264,6 @@ impl AppState {
         let stun_p = config.stun_primary_port as u64;
         let stun_s = config.stun_secondary_port as u64;
         let runtime = RuntimeConfig {
-            access_key: config.access_key.clone(),
-            require_account_auth: config.require_account_auth,
             max_relay_sessions: config.max_relay_sessions,
             relay_idle_timeout_secs: config.relay_idle_timeout_secs,
             relay_max_mbps_per_session: config.relay_max_mbps_per_session,
@@ -397,30 +391,6 @@ impl AppState {
                 "warn",
                 "account",
                 format!("已因「{}」强制下线 {} 台关联客户端设备", reason, kicked),
-            );
-        }
-        kicked
-    }
-
-    pub fn kick_anonymous_peers(&self) -> usize {
-        let peer_ids: Vec<String> = self
-            .peers
-            .iter()
-            .filter(|e| e.value().owner_account_id.is_none())
-            .map(|e| e.key().clone())
-            .collect();
-        let mut kicked = 0usize;
-        for id in peer_ids {
-            if let Some((_, rec)) = self.peers.remove(&id) {
-                let _ = rec.kick_tx.send(true);
-                kicked += 1;
-            }
-        }
-        if kicked > 0 {
-            self.push_event(
-                "warn",
-                "account",
-                format!("已开启强制账号登录策略，自动下线 {} 台未登录匿名设备", kicked),
             );
         }
         kicked
@@ -663,8 +633,6 @@ impl AppState {
             relay_port: self.relay_port(),
             max_relay_sessions: rt.max_relay_sessions,
             relay_max_mbps_per_session: rt.relay_max_mbps_per_session,
-            access_key_enabled: !rt.access_key.is_empty(),
-            require_account_auth: rt.require_account_auth,
             accounts_initialized: self.accounts.has_admin(),
             admin_auth_enabled: !self.config.admin_token.is_empty() || self.accounts.has_admin(),
             tls_enabled: !self.tls_fingerprint.read().unwrap().is_empty(),

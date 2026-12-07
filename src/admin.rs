@@ -93,9 +93,6 @@ struct UpdateConfigReq {
     relay_max_mbps_per_session: Option<u32>,
     peer_ttl_secs: Option<u64>,
     punch_timeout_ms: Option<u32>,
-    /// None = leave unchanged, Some("") = clear access key, Some("...") = set new key
-    access_key: Option<String>,
-    require_account_auth: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -105,9 +102,6 @@ struct ConfigResponse {
     relay_max_mbps_per_session: u32,
     peer_ttl_secs: u64,
     punch_timeout_ms: u32,
-    access_key_set: bool,
-    access_key_preview: String,
-    require_account_auth: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -919,22 +913,6 @@ async fn handle_acl_unblock(
     .into_response()
 }
 
-fn mask_secret(secret: &str) -> String {
-    if secret.is_empty() {
-        return String::new();
-    }
-    let chars: Vec<char> = secret.chars().collect();
-    if chars.len() <= 4 {
-        return "••••".to_string();
-    }
-    format!(
-        "{}{}••••{}",
-        chars[0],
-        chars[1],
-        chars[chars.len() - 2..].iter().collect::<String>()
-    )
-}
-
 async fn handle_get_config(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -953,9 +931,6 @@ async fn handle_get_config(
         relay_max_mbps_per_session: rt.relay_max_mbps_per_session,
         peer_ttl_secs: rt.peer_ttl_secs,
         punch_timeout_ms: rt.punch_timeout_ms,
-        access_key_set: !rt.access_key.is_empty(),
-        access_key_preview: mask_secret(&rt.access_key),
-        require_account_auth: rt.require_account_auth,
     })
     .into_response()
 }
@@ -972,8 +947,7 @@ async fn handle_update_config(
         return forbidden_response("仅管理员可修改服务端运行参数");
     }
 
-    let prev = state.runtime_config();
-    let mut rt: RuntimeConfig = prev.clone();
+    let mut rt: RuntimeConfig = state.runtime_config();
     if let Some(v) = req.max_relay_sessions {
         rt.max_relay_sessions = v.clamp(1, 10000);
     }
@@ -989,17 +963,7 @@ async fn handle_update_config(
     if let Some(v) = req.punch_timeout_ms {
         rt.punch_timeout_ms = v.clamp(800, 15000);
     }
-    if let Some(k) = req.access_key {
-        rt.access_key = k.trim().to_string();
-    }
-    if let Some(req_auth) = req.require_account_auth {
-        rt.require_account_auth = req_auth;
-    }
     state.update_runtime_config(rt.clone());
-
-    if !prev.require_account_auth && rt.require_account_auth {
-        state.kick_anonymous_peers();
-    }
 
     Json(ConfigResponse {
         max_relay_sessions: rt.max_relay_sessions,
@@ -1007,9 +971,6 @@ async fn handle_update_config(
         relay_max_mbps_per_session: rt.relay_max_mbps_per_session,
         peer_ttl_secs: rt.peer_ttl_secs,
         punch_timeout_ms: rt.punch_timeout_ms,
-        access_key_set: !rt.access_key.is_empty(),
-        access_key_preview: mask_secret(&rt.access_key),
-        require_account_auth: rt.require_account_auth,
     })
     .into_response()
 }

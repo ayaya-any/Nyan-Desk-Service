@@ -1,12 +1,9 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import {
-  Dices,
-  KeyRound,
   RotateCcw,
   Save,
+  ShieldCheck,
   Sliders,
-  Trash2,
-  UserCheck,
 } from 'lucide-react';
 import { api } from '../api';
 import type { ConfigResponse, UpdateConfigRequest } from '../types';
@@ -23,9 +20,6 @@ export function SettingsPage({ onSaved, onNotify }: SettingsPageProps) {
   const [idleSecs, setIdleSecs] = useState(120);
   const [peerTtl, setPeerTtl] = useState(65);
   const [punchMs, setPunchMs] = useState(3500);
-  const [newAccessKey, setNewAccessKey] = useState('');
-  const [clearAccessKey, setClearAccessKey] = useState(false);
-  const [requireAccountAuth, setRequireAccountAuth] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
 
@@ -39,9 +33,6 @@ export function SettingsPage({ onSaved, onNotify }: SettingsPageProps) {
       setIdleSecs(cfg.relay_idle_timeout_secs);
       setPeerTtl(cfg.peer_ttl_secs);
       setPunchMs(cfg.punch_timeout_ms);
-      setNewAccessKey('');
-      setClearAccessKey(false);
-      setRequireAccountAuth(cfg.require_account_auth);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '加载配置失败');
     } finally {
@@ -60,18 +51,7 @@ export function SettingsPage({ onSaved, onNotify }: SettingsPageProps) {
       maxMbps !== serverCfg.relay_max_mbps_per_session ||
       idleSecs !== serverCfg.relay_idle_timeout_secs ||
       peerTtl !== serverCfg.peer_ttl_secs ||
-      punchMs !== serverCfg.punch_timeout_ms ||
-      requireAccountAuth !== serverCfg.require_account_auth ||
-      newAccessKey.trim().length > 0 ||
-      clearAccessKey);
-
-  const generateKey = () => {
-    const bytes = new Uint8Array(18);
-    crypto.getRandomValues(bytes);
-    const key = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-    setNewAccessKey(key);
-    setClearAccessKey(false);
-  };
+      punchMs !== serverCfg.punch_timeout_ms);
 
   const handleSave = async (e: FormEvent) => {
     e.preventDefault();
@@ -83,13 +63,7 @@ export function SettingsPage({ onSaved, onNotify }: SettingsPageProps) {
         relay_idle_timeout_secs: Number(idleSecs) || 120,
         peer_ttl_secs: Number(peerTtl) || 65,
         punch_timeout_ms: Number(punchMs) || 3500,
-        require_account_auth: requireAccountAuth,
       };
-      if (clearAccessKey) {
-        payload.access_key = '';
-      } else if (newAccessKey.trim()) {
-        payload.access_key = newAccessKey.trim();
-      }
       const updated = await api.updateConfig(payload);
       setServerCfg(updated);
       setMaxRelays(updated.max_relay_sessions);
@@ -97,9 +71,6 @@ export function SettingsPage({ onSaved, onNotify }: SettingsPageProps) {
       setIdleSecs(updated.relay_idle_timeout_secs);
       setPeerTtl(updated.peer_ttl_secs);
       setPunchMs(updated.punch_timeout_ms);
-      setRequireAccountAuth(updated.require_account_auth);
-      setNewAccessKey('');
-      setClearAccessKey(false);
       onNotify('服务端运行参数已热更新并立即生效');
       onSaved();
     } catch (err) {
@@ -209,102 +180,30 @@ export function SettingsPage({ onSaved, onNotify }: SettingsPageProps) {
         </div>
       </div>
 
-      {/* Client Account Authentication Policy Card */}
+      {/* Mandatory Member Auth Info Card */}
       <div className="m3-card">
-        <div className="m3-card-header" style={{ marginBottom: 10 }}>
+        <div className="m3-card-header" style={{ marginBottom: 8 }}>
           <div>
             <h2 className="m3-card-title">
-              <UserCheck size={18} />
-              客户端普通成员账号认证策略
+              <ShieldCheck size={18} />
+              中继接入认证机制
             </h2>
             <p className="m3-card-desc">
-              控制 Nyan-Desk Windows / Android 客户端接入中继服务时是否强制要求登录普通成员账号
+              客户端连接本中继服务器已全面采用普通成员账号认证（Access Key 已移除）
             </p>
           </div>
-          <span className={`m3-pill ${requireAccountAuth ? 'success' : ''}`}>
-            {requireAccountAuth ? '已开启强制登录' : '可选登录（兼容匿名）'}
-          </span>
+          <span className="m3-pill success">强制成员账号登录</span>
         </div>
-
-        <label
+        <div
           className="m3-card-tonal"
           style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 16,
-            padding: '14px 16px',
+            padding: '12px 16px',
             borderRadius: 16,
-            cursor: 'pointer',
+            fontSize: 13,
+            color: 'var(--md-sys-color-on-surface-variant)',
           }}
         >
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-            <strong style={{ fontSize: 14 }}>强制客户端登录普通成员账号后才能接入中继服务</strong>
-            <span style={{ fontSize: 12.5, color: 'var(--md-sys-color-on-surface-variant)' }}>
-              开启后，未登录成员账号的匿名客户端将被自动下线且无法注册；管理员账号仅限后台管理页面，始终禁止登录客户端。关闭时仍允许客户端主动登录成员账号以绑定设备归属。
-            </span>
-          </div>
-          <input
-            type="checkbox"
-            checked={requireAccountAuth}
-            onChange={(e) => setRequireAccountAuth(e.target.checked)}
-            style={{ width: 20, height: 20, accentColor: 'var(--md-sys-color-primary)', flexShrink: 0 }}
-          />
-        </label>
-      </div>
-
-      {/* Access Key Card */}
-      <div className="m3-card">
-        <div className="m3-card-header">
-          <div>
-            <h2 className="m3-card-title">
-              <KeyRound size={18} />
-              客户端接入密钥（Access Key）
-            </h2>
-            <p className="m3-card-desc">
-              当前状态：
-              {clearAccessKey ? (
-                <strong style={{ color: 'var(--md-sys-color-warning)' }}>保存后将清空密钥（开放模式）</strong>
-              ) : serverCfg?.access_key_set ? (
-                <strong className="mono" style={{ color: 'var(--md-sys-color-success)' }}>
-                  已启用（{serverCfg.access_key_preview}）
-                </strong>
-              ) : (
-                <span>未设置（允许任意客户端注册）</span>
-              )}
-            </p>
-          </div>
-        </div>
-
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center' }}>
-          <input
-            type="text"
-            className="m3-input mono"
-            style={{ flex: 1, minWidth: 260 }}
-            placeholder="留空则保持当前密钥不变；输入新字符串可立即轮换密钥"
-            value={newAccessKey}
-            onChange={(e) => {
-              setNewAccessKey(e.target.value);
-              setClearAccessKey(false);
-            }}
-          />
-          <button type="button" className="m3-btn m3-btn-tonal" onClick={generateKey}>
-            <Dices size={16} />
-            随机生成
-          </button>
-          {serverCfg?.access_key_set && (
-            <button
-              type="button"
-              className="m3-btn m3-btn-danger-tonal"
-              onClick={() => {
-                setNewAccessKey('');
-                setClearAccessKey(true);
-              }}
-            >
-              <Trash2 size={16} />
-              清空密钥
-            </button>
-          )}
+          所有接入中继服务器的 Nyan-Desk Windows / Android 客户端均需登录有效的「普通成员」账号。管理员账号仅限登录后台管理页面与管理普通成员，无法用于客户端接入。
         </div>
       </div>
 

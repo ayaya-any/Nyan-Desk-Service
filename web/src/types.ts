@@ -25,8 +25,6 @@ export interface ServerEndpointsInfo {
   relay_port: number;
   max_relay_sessions: number;
   relay_max_mbps_per_session: number;
-  access_key_enabled: boolean;
-  require_account_auth: boolean;
   accounts_initialized: boolean;
   admin_auth_enabled: boolean;
   tls_enabled?: boolean;
@@ -207,9 +205,6 @@ export interface ConfigResponse {
   relay_max_mbps_per_session: number;
   peer_ttl_secs: number;
   punch_timeout_ms: number;
-  access_key_set: boolean;
-  access_key_preview: string;
-  require_account_auth: boolean;
 }
 
 export interface UpdateConfigRequest {
@@ -218,8 +213,6 @@ export interface UpdateConfigRequest {
   relay_max_mbps_per_session?: number;
   peer_ttl_secs?: number;
   punch_timeout_ms?: number;
-  access_key?: string;
-  require_account_auth?: boolean;
 }
 
 export type NavTab =
