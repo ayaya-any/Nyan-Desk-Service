@@ -2,6 +2,7 @@ use anyhow::Result;
 use clap::Parser;
 use nyan_desk_service::config::{CliArgs, ServerConfig};
 use nyan_desk_service::start_service;
+use std::path::PathBuf;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -9,25 +10,45 @@ use tracing_subscriber::EnvFilter;
 async fn main() -> Result<()> {
     let args = CliArgs::parse();
 
+    if args.init_config {
+        let target = args
+            .config
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("config.toml"));
+        if target.exists() {
+            anyhow::bail!(
+                "Config file already exists at {} (remove it first or specify another path with --config)",
+                target.display()
+            );
+        }
+        ServerConfig::write_default_toml(&target)?;
+        println!("Generated default TOML config at {}", target.display());
+        return Ok(());
+    }
+
+    let loaded = ServerConfig::load_with_auto_init(&args)?;
+    let cfg = loaded.config;
+
     let env_filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&args.log_level));
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&cfg.log_level));
     tracing_subscriber::fmt()
         .with_env_filter(env_filter)
         .with_target(false)
         .compact()
         .init();
 
-    let mut cfg = ServerConfig::load(&args)?;
-    if cfg.accounts_file.trim().is_empty() {
-        let default_path = args
-            .config
-            .as_ref()
-            .and_then(|p| p.parent())
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(|dir| dir.join("nyan-accounts.json"))
-            .unwrap_or_else(|| std::path::PathBuf::from("nyan-accounts.json"));
-        cfg.accounts_file = default_path.to_string_lossy().into_owned();
+    if let Some(ref cfg_path) = cfg.config_file_path {
+        if loaded.created_default_config {
+            info!(
+                config_file = %cfg_path.display(),
+                "Generated default TOML configuration file on first startup"
+            );
+        } else {
+            info!(config_file = %cfg_path.display(), "Loaded TOML configuration file");
+        }
     }
+    info!(database = %cfg.database_path, "Using SQLite database storage");
+
     let service = start_service(cfg).await?;
 
     info!("Press Ctrl+C to shut down Nyan-Desk-Service gracefully");

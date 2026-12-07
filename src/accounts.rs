@@ -1,3 +1,4 @@
+use crate::db::Database;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use dashmap::DashMap;
@@ -6,7 +7,8 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
+use tracing::{info, warn};
 
 const PBKDF2_ITERATIONS: u32 = 20_000;
 const WEB_SESSION_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000; // 7 days
@@ -101,9 +103,8 @@ pub struct SessionRecord {
     pub expires_at_ms: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct AccountsFilePayload {
-    version: u32,
+#[derive(Debug, Clone, Deserialize)]
+struct LegacyAccountsFilePayload {
     accounts: Vec<AccountRecord>,
 }
 
@@ -133,37 +134,64 @@ impl fmt::Display for AccountError {
 impl std::error::Error for AccountError {}
 
 pub struct AccountStore {
-    file_path: Option<PathBuf>,
+    db: Arc<Database>,
     accounts: RwLock<HashMap<String, AccountRecord>>, // keyed by account id
     sessions: DashMap<String, SessionRecord>,         // keyed by session token
 }
 
 impl AccountStore {
     pub fn load_or_init(
-        file_path: Option<PathBuf>,
+        db: Arc<Database>,
+        legacy_json_path: Option<PathBuf>,
         bootstrap_admin_username: &str,
         bootstrap_admin_password: &str,
     ) -> Result<Self> {
-        let mut map = HashMap::new();
-        if let Some(ref path) = file_path {
-            if path.exists() {
-                let raw = std::fs::read_to_string(path)
-                    .with_context(|| format!("Failed to read accounts file {}", path.display()))?;
+        // Optional one-time seamless migration from legacy nyan-accounts.json when SQLite has no accounts
+        if let Some(ref json_path) = legacy_json_path {
+            if json_path.exists() {
+                let raw = std::fs::read_to_string(json_path).with_context(|| {
+                    format!("Failed to read legacy accounts file {}", json_path.display())
+                })?;
                 if !raw.trim().is_empty() {
-                    let parsed: AccountsFilePayload = serde_json::from_str(&raw).with_context(|| {
-                        format!("Failed to parse accounts file {}", path.display())
-                    })?;
-                    for acc in parsed.accounts {
-                        map.insert(acc.id.clone(), acc);
+                    let parsed: LegacyAccountsFilePayload =
+                        serde_json::from_str(&raw).with_context(|| {
+                            format!(
+                                "Failed to parse legacy accounts file {}",
+                                json_path.display()
+                            )
+                        })?;
+                    let migrated = db.import_accounts_if_empty(&parsed.accounts)?;
+                    if migrated > 0 {
+                        info!(
+                            count = migrated,
+                            source = %json_path.display(),
+                            db = %db.display_path(),
+                            "Migrated legacy JSON accounts into SQLite database"
+                        );
                     }
                 }
             }
         }
 
+        let mut map = HashMap::new();
+        for acc in db.load_accounts()? {
+            map.insert(acc.id.clone(), acc);
+        }
+
+        let sessions = DashMap::new();
+        let now_ms = Utc::now().timestamp_millis();
+        for sess in db.load_active_sessions(now_ms)? {
+            if let Some(acc) = map.get(&sess.account_id) {
+                if acc.enabled {
+                    sessions.insert(sess.token.clone(), sess);
+                }
+            }
+        }
+
         let store = Self {
-            file_path,
+            db,
             accounts: RwLock::new(map),
-            sessions: DashMap::new(),
+            sessions,
         };
 
         let pass = bootstrap_admin_password.trim();
@@ -175,7 +203,9 @@ impl AccountStore {
             };
             store
                 .bootstrap_admin(user, "系统管理员", pass)
-                .map_err(|e| anyhow::anyhow!("Failed to initialize bootstrap admin account: {e}"))?;
+                .map_err(|e| {
+                    anyhow::anyhow!("Failed to initialize bootstrap admin account: {e}")
+                })?;
         }
 
         Ok(store)
@@ -262,22 +292,26 @@ impl AccountStore {
             last_login_at_ms: None,
         };
 
-        let snapshot = {
-            let mut guard = self.accounts.write().unwrap();
-            if guard.values().any(|a| a.role == AccountRole::Admin) {
-                return Err(AccountError::Conflict("系统已存在管理员账号，无需重复初始化".to_string()));
-            }
-            if guard
-                .values()
-                .any(|a| a.username.eq_ignore_ascii_case(&rec.username))
-            {
-                return Err(AccountError::Conflict(format!("用户名 {} 已存在", rec.username)));
-            }
-            guard.insert(rec.id.clone(), rec.clone());
-            guard.values().cloned().collect::<Vec<_>>()
-        };
+        let mut guard = self.accounts.write().unwrap();
+        if guard.values().any(|a| a.role == AccountRole::Admin) {
+            return Err(AccountError::Conflict(
+                "系统已存在管理员账号，无需重复初始化".to_string(),
+            ));
+        }
+        if guard
+            .values()
+            .any(|a| a.username.eq_ignore_ascii_case(&rec.username))
+        {
+            return Err(AccountError::Conflict(format!(
+                "用户名 {} 已存在",
+                rec.username
+            )));
+        }
 
-        self.persist(&snapshot)?;
+        self.db
+            .insert_account(&rec)
+            .map_err(|e| AccountError::Storage(format!("写入 SQLite 管理员账号失败: {e}")))?;
+        guard.insert(rec.id.clone(), rec.clone());
         Ok(rec)
     }
 
@@ -310,19 +344,21 @@ impl AccountStore {
             last_login_at_ms: None,
         };
 
-        let snapshot = {
-            let mut guard = self.accounts.write().unwrap();
-            if guard
-                .values()
-                .any(|a| a.username.eq_ignore_ascii_case(&rec.username))
-            {
-                return Err(AccountError::Conflict(format!("用户名「{}」已存在", rec.username)));
-            }
-            guard.insert(rec.id.clone(), rec.clone());
-            guard.values().cloned().collect::<Vec<_>>()
-        };
+        let mut guard = self.accounts.write().unwrap();
+        if guard
+            .values()
+            .any(|a| a.username.eq_ignore_ascii_case(&rec.username))
+        {
+            return Err(AccountError::Conflict(format!(
+                "用户名「{}」已存在",
+                rec.username
+            )));
+        }
 
-        self.persist(&snapshot)?;
+        self.db
+            .insert_account(&rec)
+            .map_err(|e| AccountError::Storage(format!("写入 SQLite 成员账号失败: {e}")))?;
+        guard.insert(rec.id.clone(), rec.clone());
         Ok(rec)
     }
 
@@ -340,44 +376,47 @@ impl AccountStore {
         }
 
         let mut revoke_sessions = false;
-        let (updated, snapshot) = {
+        let updated = {
             let mut guard = self.accounts.write().unwrap();
-            let acc = guard
-                .get_mut(id)
+            let existing = guard
+                .get(id)
                 .ok_or_else(|| AccountError::NotFound("账号不存在".to_string()))?;
 
-            if acc.role != AccountRole::Member {
+            if existing.role != AccountRole::Member {
                 return Err(AccountError::Forbidden(
-                    "管理员管理列表仅允许管理普通成员账号，修改自身资料请前往「个人账号」".to_string(),
+                    "管理员管理列表仅允许管理普通成员账号，修改自身资料请前往「个人账号」"
+                        .to_string(),
                 ));
             }
 
+            let mut candidate = existing.clone();
             if let Some(dn) = display_name {
-                acc.display_name = normalize_display_name(&dn, &acc.username);
+                candidate.display_name = normalize_display_name(&dn, &candidate.username);
             }
             if let Some(en) = enabled {
-                if acc.enabled && !en {
+                if candidate.enabled && !en {
                     revoke_sessions = true;
                 }
-                acc.enabled = en;
+                candidate.enabled = en;
             }
             if let Some(pwd) = new_password {
                 if !pwd.is_empty() {
                     let salt = generate_hex(16);
-                    acc.password_hash = hash_password(&pwd, &salt, PBKDF2_ITERATIONS);
-                    acc.password_salt = salt;
-                    acc.password_iterations = PBKDF2_ITERATIONS;
+                    candidate.password_hash = hash_password(&pwd, &salt, PBKDF2_ITERATIONS);
+                    candidate.password_salt = salt;
+                    candidate.password_iterations = PBKDF2_ITERATIONS;
                     revoke_sessions = true;
                 }
             }
-            acc.updated_at_ms = Utc::now().timestamp_millis();
+            candidate.updated_at_ms = Utc::now().timestamp_millis();
 
-            let cloned = acc.clone();
-            let all = guard.values().cloned().collect::<Vec<_>>();
-            (cloned, all)
+            self.db
+                .update_account(&candidate)
+                .map_err(|e| AccountError::Storage(format!("更新 SQLite 账号失败: {e}")))?;
+            guard.insert(candidate.id.clone(), candidate.clone());
+            candidate
         };
 
-        self.persist(&snapshot)?;
         if revoke_sessions {
             self.revoke_all_for_account(&updated.id, None);
         }
@@ -385,7 +424,7 @@ impl AccountStore {
     }
 
     pub fn delete_member(&self, id: &str) -> Result<AccountRecord, AccountError> {
-        let (removed, snapshot) = {
+        let removed = {
             let mut guard = self.accounts.write().unwrap();
             let target = guard
                 .get(id)
@@ -393,12 +432,12 @@ impl AccountStore {
             if target.role != AccountRole::Member {
                 return Err(AccountError::Forbidden("不允许删除管理员账号".to_string()));
             }
-            let removed = guard.remove(id).unwrap();
-            let all = guard.values().cloned().collect::<Vec<_>>();
-            (removed, all)
+            self.db
+                .delete_account(id)
+                .map_err(|e| AccountError::Storage(format!("删除 SQLite 账号失败: {e}")))?;
+            guard.remove(id).unwrap()
         };
 
-        self.persist(&snapshot)?;
         self.revoke_all_for_account(&removed.id, None);
         Ok(removed)
     }
@@ -420,35 +459,42 @@ impl AccountStore {
             validate_password(new_pwd)?;
         }
 
-        let (updated, snapshot) = {
+        let updated = {
             let mut guard = self.accounts.write().unwrap();
-            let acc = guard
-                .get_mut(id)
+            let existing = guard
+                .get(id)
                 .ok_or_else(|| AccountError::NotFound("当前账号不存在".to_string()))?;
 
+            let mut candidate = existing.clone();
             if changing_password {
                 let cur = current_password.as_deref().unwrap_or("");
-                if !verify_password(cur, &acc.password_salt, &acc.password_hash, acc.password_iterations) {
+                if !verify_password(
+                    cur,
+                    &candidate.password_salt,
+                    &candidate.password_hash,
+                    candidate.password_iterations,
+                ) {
                     return Err(AccountError::Unauthorized("当前密码不正确".to_string()));
                 }
                 let new_pwd = new_password.as_deref().unwrap();
                 let salt = generate_hex(16);
-                acc.password_hash = hash_password(new_pwd, &salt, PBKDF2_ITERATIONS);
-                acc.password_salt = salt;
-                acc.password_iterations = PBKDF2_ITERATIONS;
+                candidate.password_hash = hash_password(new_pwd, &salt, PBKDF2_ITERATIONS);
+                candidate.password_salt = salt;
+                candidate.password_iterations = PBKDF2_ITERATIONS;
             }
 
             if let Some(dn) = display_name {
-                acc.display_name = normalize_display_name(&dn, &acc.username);
+                candidate.display_name = normalize_display_name(&dn, &candidate.username);
             }
-            acc.updated_at_ms = Utc::now().timestamp_millis();
+            candidate.updated_at_ms = Utc::now().timestamp_millis();
 
-            let cloned = acc.clone();
-            let all = guard.values().cloned().collect::<Vec<_>>();
-            (cloned, all)
+            self.db
+                .update_account(&candidate)
+                .map_err(|e| AccountError::Storage(format!("更新 SQLite 个人资料失败: {e}")))?;
+            guard.insert(candidate.id.clone(), candidate.clone());
+            candidate
         };
 
-        self.persist(&snapshot)?;
         if changing_password {
             self.revoke_all_for_account(&updated.id, keep_web_token);
         }
@@ -462,16 +508,17 @@ impl AccountStore {
             SessionScope::Client => CLIENT_SESSION_TTL_MS,
         };
         let token = generate_hex(32);
-        self.sessions.insert(
-            token.clone(),
-            SessionRecord {
-                token: token.clone(),
-                account_id: account_id.to_string(),
-                scope,
-                created_at_ms: now,
-                expires_at_ms: now + ttl,
-            },
-        );
+        let rec = SessionRecord {
+            token: token.clone(),
+            account_id: account_id.to_string(),
+            scope,
+            created_at_ms: now,
+            expires_at_ms: now + ttl,
+        };
+        if let Err(err) = self.db.insert_session(&rec) {
+            warn!(error = %err, "Failed to persist session to SQLite");
+        }
+        self.sessions.insert(token.clone(), rec);
         token
     }
 
@@ -542,15 +589,15 @@ impl AccountStore {
 
     fn mark_last_login(&self, account_id: &str) -> Option<AccountRecord> {
         let now = Utc::now().timestamp_millis();
-        let (updated, snapshot) = {
+        let updated = {
             let mut guard = self.accounts.write().unwrap();
             let acc = guard.get_mut(account_id)?;
             acc.last_login_at_ms = Some(now);
-            let cloned = acc.clone();
-            let all = guard.values().cloned().collect::<Vec<_>>();
-            (cloned, all)
+            acc.clone()
         };
-        let _ = self.persist(&snapshot);
+        if let Err(err) = self.db.update_account_last_login(account_id, now) {
+            warn!(error = %err, "Failed to update account last_login_at_ms in SQLite");
+        }
         Some(updated)
     }
 
@@ -565,22 +612,28 @@ impl AccountStore {
         }
         if Utc::now().timestamp_millis() > session.expires_at_ms {
             self.sessions.remove(clean);
+            let _ = self.db.delete_session(clean);
             return None;
         }
         let acc = self.accounts.read().unwrap().get(&session.account_id).cloned()?;
         if !acc.enabled {
             self.sessions.remove(clean);
+            let _ = self.db.delete_session(clean);
             return None;
         }
         if required_scope == SessionScope::Client && acc.role != AccountRole::Member {
             self.sessions.remove(clean);
+            let _ = self.db.delete_session(clean);
             return None;
         }
         Some(acc)
     }
 
     pub fn revoke_session(&self, token: &str) -> bool {
-        self.sessions.remove(token.trim()).is_some()
+        let clean = token.trim();
+        let removed = self.sessions.remove(clean).is_some();
+        let _ = self.db.delete_session(clean);
+        removed
     }
 
     pub fn revoke_all_for_account(&self, account_id: &str, except_token: Option<&str>) {
@@ -596,6 +649,9 @@ impl AccountStore {
         for tok in tokens {
             self.sessions.remove(&tok);
         }
+        if let Err(err) = self.db.delete_sessions_for_account(account_id, except_token) {
+            warn!(error = %err, "Failed to revoke account sessions in SQLite");
+        }
     }
 
     pub fn cleanup_expired_sessions(&self) {
@@ -609,48 +665,22 @@ impl AccountStore {
         for tok in expired {
             self.sessions.remove(&tok);
         }
-    }
-
-    fn persist(&self, accounts: &[AccountRecord]) -> Result<(), AccountError> {
-        let Some(ref path) = self.file_path else {
-            return Ok(());
-        };
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| AccountError::Storage(format!("创建账号存储目录失败: {e}")))?;
-            }
-        }
-        let payload = AccountsFilePayload {
-            version: 1,
-            accounts: accounts.to_vec(),
-        };
-        let json = serde_json::to_string_pretty(&payload)
-            .map_err(|e| AccountError::Storage(format!("序列化账号数据失败: {e}")))?;
-        let tmp_path = path.with_extension("json.tmp");
-        std::fs::write(&tmp_path, json.as_bytes())
-            .map_err(|e| AccountError::Storage(format!("写入临时账号文件失败: {e}")))?;
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
-        }
-        if let Err(rename_err) = std::fs::rename(&tmp_path, path) {
-            std::fs::write(path, json.as_bytes()).map_err(|e| {
-                AccountError::Storage(format!("保存账号文件失败 ({rename_err} / {e})"))
-            })?;
-            let _ = std::fs::remove_file(&tmp_path);
-        }
-        Ok(())
+        let _ = self.db.cleanup_expired_sessions(now);
     }
 }
 
 fn validate_username(raw: &str) -> Result<String, AccountError> {
     let u = raw.trim();
     if u.len() < 3 || u.len() > 32 {
-        return Err(AccountError::Validation("用户名长度需在 3 到 32 位之间".to_string()));
+        return Err(AccountError::Validation(
+            "用户名长度需在 3 到 32 位之间".to_string(),
+        ));
     }
     let bytes = u.as_bytes();
     if !bytes[0].is_ascii_alphanumeric() {
-        return Err(AccountError::Validation("用户名必须以英文字母或数字开头".to_string()));
+        return Err(AccountError::Validation(
+            "用户名必须以英文字母或数字开头".to_string(),
+        ));
     }
     if !bytes
         .iter()
@@ -665,7 +695,9 @@ fn validate_username(raw: &str) -> Result<String, AccountError> {
 
 fn validate_password(password: &str) -> Result<(), AccountError> {
     if password.len() < 6 || password.len() > 128 {
-        return Err(AccountError::Validation("密码长度需在 6 到 128 位之间".to_string()));
+        return Err(AccountError::Validation(
+            "密码长度需在 6 到 128 位之间".to_string(),
+        ));
     }
     Ok(())
 }

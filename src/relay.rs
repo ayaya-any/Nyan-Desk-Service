@@ -102,7 +102,7 @@ async fn handle_relay_incoming(mut stream: TcpStream, peer_addr: SocketAddr, sta
     }
 
     enum PairOutcome {
-        Paired(TcpStream, TcpStream, PairedMetadata),
+        Paired(TcpStream, TcpStream, Box<PairedMetadata>),
         Waiting,
         MissingRoom,
         DuplicateRole,
@@ -152,7 +152,7 @@ async fn handle_relay_incoming(mut stream: TcpStream, peer_addr: SocketAddr, sta
 
         if let Some((host_s, client_s, meta)) = paired {
             state.relay_rooms.remove(&hs.session_token);
-            PairOutcome::Paired(host_s, client_s, meta)
+            PairOutcome::Paired(host_s, client_s, Box::new(meta))
         } else {
             status
         }
@@ -175,7 +175,7 @@ async fn handle_relay_incoming(mut stream: TcpStream, peer_addr: SocketAddr, sta
             warn!(token = %hs.session_token, role = ?hs.role, %peer_addr, "Duplicate relay role");
         }
         PairOutcome::Paired(host_stream, client_stream, meta) => {
-            bridge_relay_streams(hs.session_token, host_stream, client_stream, meta, state).await;
+            bridge_relay_streams(hs.session_token, host_stream, client_stream, *meta, state).await;
         }
     }
 }

@@ -1,6 +1,7 @@
 pub mod accounts;
 pub mod admin;
 pub mod config;
+pub mod db;
 pub mod protocol;
 pub mod relay;
 pub mod signal;
@@ -198,6 +199,7 @@ pub async fn start_service(config: ServerConfig) -> Result<RunningService> {
         ?stun_secondary_addr,
         %relay_addr,
         ?metrics_addr,
+        database = %state.db.display_path(),
         tls_enabled = tls_ctx.is_some(),
         "Nyan-Desk-Service is online"
     );

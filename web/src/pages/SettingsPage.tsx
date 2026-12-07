@@ -1,5 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import {
+  Database,
+  FileText,
   RotateCcw,
   Save,
   ShieldCheck,
@@ -71,7 +73,11 @@ export function SettingsPage({ onSaved, onNotify }: SettingsPageProps) {
       setIdleSecs(updated.relay_idle_timeout_secs);
       setPeerTtl(updated.peer_ttl_secs);
       setPunchMs(updated.punch_timeout_ms);
-      onNotify('服务端运行参数已热更新并立即生效');
+      onNotify(
+        updated.persisted_to_config
+          ? '服务端运行参数已热更新并同步保存至 TOML 配置文件'
+          : '服务端运行参数已热更新并立即生效',
+      );
       onSaved();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '保存配置失败');
@@ -179,6 +185,80 @@ export function SettingsPage({ onSaved, onNotify }: SettingsPageProps) {
           </div>
         </div>
       </div>
+
+      {/* TOML Config & SQLite Database Storage Card */}
+      {serverCfg && (
+        <div className="m3-card">
+          <div className="m3-card-header" style={{ marginBottom: 12 }}>
+            <div>
+              <h2 className="m3-card-title">
+                <Database size={18} />
+                TOML 配置文件与 SQLite 数据库
+              </h2>
+              <p className="m3-card-desc">
+                热配置参数会自动写回关联的 TOML 配置文件；账号、会话、ACL 与审计日志均由 SQLite 持久化存储
+              </p>
+            </div>
+            <span className="m3-pill primary">{serverCfg.database_engine}</span>
+          </div>
+
+          <div className="m3-grid-2">
+            <div className="m3-card-tonal" style={{ padding: '14px 16px', borderRadius: 16 }}>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  fontSize: 12.5,
+                  fontWeight: 600,
+                  color: 'var(--md-sys-color-on-surface-variant)',
+                }}
+              >
+                <FileText size={14} />
+                TOML 配置文件路径
+              </div>
+              <div
+                className="mono"
+                style={{
+                  fontSize: 13,
+                  marginTop: 6,
+                  wordBreak: 'break-all',
+                  color: 'var(--md-sys-color-on-surface)',
+                }}
+              >
+                {serverCfg.config_file_path || '未绑定配置文件（仅使用命令行/默认参数运行）'}
+              </div>
+            </div>
+
+            <div className="m3-card-tonal" style={{ padding: '14px 16px', borderRadius: 16 }}>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  fontSize: 12.5,
+                  fontWeight: 600,
+                  color: 'var(--md-sys-color-on-surface-variant)',
+                }}
+              >
+                <Database size={14} />
+                SQLite 数据库路径
+              </div>
+              <div
+                className="mono"
+                style={{
+                  fontSize: 13,
+                  marginTop: 6,
+                  wordBreak: 'break-all',
+                  color: 'var(--md-sys-color-on-surface)',
+                }}
+              >
+                {serverCfg.database_path}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Mandatory Member Auth Info Card */}
       <div className="m3-card">

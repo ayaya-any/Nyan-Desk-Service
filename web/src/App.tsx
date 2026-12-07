@@ -14,8 +14,8 @@ import {
   Users,
 } from 'lucide-react';
 import { api, setStoredToken, UnauthorizedError } from './api';
-import { LoginDialog } from './components/M3Dialog';
 import { AccountsPage } from './pages/AccountsPage';
+import { LoginPage } from './pages/LoginPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { PeersPage } from './pages/PeersPage';
 import { ProfilePage } from './pages/ProfilePage';
@@ -37,6 +37,45 @@ const SEED_OPTIONS: { id: ThemeSeed; name: string; color: string }[] = [
   { id: 'emerald', name: '翡翠青', color: '#006A6A' },
   { id: 'rose', name: '珊瑚绯', color: '#9C4146' },
 ];
+
+const TAB_ROUTES: Record<NavTab, string> = {
+  overview: '/',
+  peers: '/peers',
+  relays: '/relays',
+  accounts: '/accounts',
+  security: '/security',
+  settings: '/settings',
+  profile: '/profile',
+};
+
+function normalizePath(raw: string): string {
+  const trimmed = raw.replace(/\/+$/, '');
+  return trimmed === '' ? '/' : trimmed;
+}
+
+function pathToTab(pathname: string): NavTab {
+  switch (normalizePath(pathname)) {
+    case '/peers':
+      return 'peers';
+    case '/relays':
+      return 'relays';
+    case '/accounts':
+      return 'accounts';
+    case '/security':
+      return 'security';
+    case '/settings':
+      return 'settings';
+    case '/profile':
+      return 'profile';
+    default:
+      return 'overview';
+  }
+}
+
+function isAuthPath(pathname: string): boolean {
+  const norm = normalizePath(pathname);
+  return norm === '/login' || norm === '/setup';
+}
 
 const ADMIN_NAV_META: Record<NavTab, { label: string; subtitle: string }> = {
   overview: {
@@ -61,7 +100,7 @@ const ADMIN_NAV_META: Record<NavTab, { label: string; subtitle: string }> = {
   },
   settings: {
     label: '参数热配置',
-    subtitle: '在线调整并发上限、带宽限速、设备 TTL 与打洞参数',
+    subtitle: '在线调整并发上限、带宽限速、设备 TTL 与打洞参数（自动同步 TOML）',
   },
   profile: {
     label: '个人账号',
@@ -123,7 +162,11 @@ function readInitialSeed(): ThemeSeed {
 }
 
 export function App() {
-  const [tab, setTab] = useState<NavTab>('overview');
+  const initialPath = normalizePath(window.location.pathname);
+  const [pathname, setPathname] = useState<string>(initialPath);
+  const [tab, setTab] = useState<NavTab>(() => pathToTab(initialPath));
+  const redirectPathRef = useRef<string>(isAuthPath(initialPath) ? '/' : initialPath);
+
   const [mode, setMode] = useState<ColorMode>(readInitialMode);
   const [seed, setSeed] = useState<ThemeSeed>(readInitialSeed);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -132,6 +175,7 @@ export function App() {
   const [authRequired, setAuthRequired] = useState(false);
   const [setupRequired, setSetupRequired] = useState(false);
   const [legacyTokenEnabled, setLegacyTokenEnabled] = useState(false);
+  const [serverVersion, setServerVersion] = useState<string | undefined>(undefined);
   const [authenticated, setAuthenticated] = useState(false);
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
 
@@ -147,6 +191,41 @@ export function App() {
     setSnack(msg);
     if (snackTimerRef.current) window.clearTimeout(snackTimerRef.current);
     snackTimerRef.current = window.setTimeout(() => setSnack(null), 3200);
+  }, []);
+
+  const navigatePath = useCallback((nextRaw: string, replace = false) => {
+    const next = normalizePath(nextRaw);
+    if (normalizePath(window.location.pathname) !== next) {
+      if (replace) {
+        window.history.replaceState(null, '', next);
+      } else {
+        window.history.pushState(null, '', next);
+      }
+    }
+    setPathname(next);
+    if (!isAuthPath(next)) {
+      setTab(pathToTab(next));
+    }
+  }, []);
+
+  const navigateTab = useCallback(
+    (nextTab: NavTab) => {
+      setTab(nextTab);
+      navigatePath(TAB_ROUTES[nextTab], false);
+    },
+    [navigatePath],
+  );
+
+  useEffect(() => {
+    const onPopState = () => {
+      const next = normalizePath(window.location.pathname);
+      setPathname(next);
+      if (!isAuthPath(next)) {
+        setTab(pathToTab(next));
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
   const isAdmin = currentUser?.role !== 'member';
@@ -179,6 +258,7 @@ export function App() {
       setAuthRequired(status.auth_required);
       setSetupRequired(status.setup_required);
       setLegacyTokenEnabled(status.legacy_token_enabled);
+      setServerVersion(status.version);
       setAuthenticated(status.authenticated);
       setCurrentUser(status.user);
     } catch {
@@ -195,17 +275,50 @@ export function App() {
     void checkAuth();
   }, [checkAuth]);
 
+  const needsSetupPage =
+    authChecked && setupRequired && (!authenticated || currentUser?.auth_mode === 'local_open');
+  const needsLoginPage = authChecked && authRequired && !authenticated;
+  const showLoginPage = needsSetupPage || needsLoginPage;
+
+  // Synchronize URL between standalone /login|/setup pages and console routes
+  useEffect(() => {
+    if (!authChecked) return;
+    if (needsSetupPage) {
+      if (!isAuthPath(pathname)) {
+        redirectPathRef.current = pathname;
+      }
+      if (pathname !== '/setup') {
+        navigatePath('/setup', true);
+      }
+      return;
+    }
+    if (needsLoginPage) {
+      if (!isAuthPath(pathname)) {
+        redirectPathRef.current = pathname;
+      }
+      if (pathname !== '/login') {
+        navigatePath('/login', true);
+      }
+      return;
+    }
+    // Authenticated -> leave /login or /setup automatically
+    if (isAuthPath(pathname)) {
+      const target = isAuthPath(redirectPathRef.current) ? '/' : redirectPathRef.current;
+      navigatePath(target, true);
+    }
+  }, [authChecked, needsSetupPage, needsLoginPage, pathname, navigatePath]);
+
   // Ensure member cannot stay on admin-only tabs
   useEffect(() => {
-    if (!isAdmin && (tab === 'accounts' || tab === 'security' || tab === 'settings')) {
-      setTab('overview');
+    if (
+      authChecked &&
+      !showLoginPage &&
+      !isAdmin &&
+      (tab === 'accounts' || tab === 'security' || tab === 'settings')
+    ) {
+      navigatePath('/', true);
     }
-  }, [isAdmin, tab]);
-
-  const needsSetupGate =
-    authChecked && setupRequired && (!authenticated || currentUser?.auth_mode === 'local_open');
-  const needsLoginGate = authChecked && authRequired && !authenticated;
-  const showAuthModal = needsSetupGate || needsLoginGate;
+  }, [authChecked, showLoginPage, isAdmin, tab, navigatePath]);
 
   const fetchOverviewOnce = useCallback(
     async (manual = false) => {
@@ -232,9 +345,9 @@ export function App() {
     [notify],
   );
 
-  // Subscribe to SSE stream when authenticated and not gated by initial setup
+  // Subscribe to SSE stream when authenticated and inside console
   useEffect(() => {
-    if (!authChecked || !authenticated || showAuthModal) return;
+    if (!authChecked || !authenticated || showLoginPage) return;
 
     let closed = false;
     void fetchOverviewOnce(false);
@@ -277,7 +390,20 @@ export function App() {
       closed = true;
       es.close();
     };
-  }, [authChecked, authenticated, showAuthModal, fetchOverviewOnce, notify]);
+  }, [authChecked, authenticated, showLoginPage, fetchOverviewOnce, notify]);
+
+  const enterAfterAuth = (user: AuthUser) => {
+    const rawTarget = redirectPathRef.current;
+    const candidateTab = pathToTab(rawTarget);
+    const isAdminUser = user.role !== 'member';
+    const targetTab: NavTab =
+      !isAdminUser &&
+      (candidateTab === 'accounts' || candidateTab === 'security' || candidateTab === 'settings')
+        ? 'overview'
+        : candidateTab;
+    redirectPathRef.current = '/';
+    navigatePath(TAB_ROUTES[targetTab], true);
+  };
 
   const handleSetupAdmin = async (username: string, displayName: string, password: string) => {
     const res = await api.setupAdmin(username, displayName, password);
@@ -285,7 +411,7 @@ export function App() {
     setAuthRequired(true);
     setAuthenticated(true);
     setCurrentUser(res.user);
-    setTab('overview');
+    enterAfterAuth(res.user);
     notify(res.message);
   };
 
@@ -294,7 +420,7 @@ export function App() {
     setAuthRequired(true);
     setAuthenticated(true);
     setCurrentUser(res.user);
-    setTab('overview');
+    enterAfterAuth(res.user);
     notify(res.message);
   };
 
@@ -303,12 +429,13 @@ export function App() {
     setAuthRequired(true);
     setAuthenticated(true);
     setCurrentUser(res.user);
-    setTab('overview');
+    enterAfterAuth(res.user);
     notify(res.message);
   };
 
   const handleLogout = async () => {
     await api.logout();
+    redirectPathRef.current = '/';
     setAuthenticated(false);
     setCurrentUser(null);
     setOverview(null);
@@ -359,6 +486,51 @@ export function App() {
 
   const navMeta = isAdmin ? ADMIN_NAV_META : MEMBER_NAV_META;
 
+  // 1. Initial authentication check splash (prevents shell flash before /login)
+  if (!authChecked) {
+    return (
+      <div className="m3-auth-loading">
+        <img
+          src="/nyan-service-logo.png"
+          alt="Nyan-Desk Service"
+          width={64}
+          height={64}
+          style={{
+            objectFit: 'contain',
+            filter: 'drop-shadow(0 4px 10px rgba(15, 23, 42, 0.16))',
+          }}
+        />
+        <div style={{ fontWeight: 600 }}>正在检查 Nyan-Desk-Service 认证状态…</div>
+      </div>
+    );
+  }
+
+  // 2. Dedicated full-screen Login / First-time Admin Setup Page
+  if (showLoginPage) {
+    return (
+      <>
+        <LoginPage
+          setupRequired={needsSetupPage}
+          legacyTokenEnabled={legacyTokenEnabled}
+          serverVersion={serverVersion}
+          mode={mode}
+          seed={seed}
+          onToggleMode={() => setMode((m) => (m === 'light' ? 'dark' : 'light'))}
+          onSelectSeed={setSeed}
+          onSetupAdmin={handleSetupAdmin}
+          onLoginPassword={handleLoginPassword}
+          onLoginToken={handleLoginToken}
+        />
+        {snack && (
+          <div className="m3-snackbar" role="status" aria-live="polite">
+            {snack}
+          </div>
+        )}
+      </>
+    );
+  }
+
+  // 3. Authenticated Management Console Shell
   return (
     <div className="m3-shell">
       {/* Desktop M3 Navigation Drawer */}
@@ -392,7 +564,7 @@ export function App() {
                 key={item.id}
                 type="button"
                 className={`m3-nav-item ${active ? 'active' : ''}`}
-                onClick={() => setTab(item.id)}
+                onClick={() => navigateTab(item.id)}
               >
                 <Icon size={20} />
                 <span>{item.label}</span>
@@ -455,12 +627,12 @@ export function App() {
             </span>
 
             {/* Signed-in Identity Pill */}
-            {currentUser && !showAuthModal && (
+            {currentUser && (
               <button
                 type="button"
                 className={`m3-pill ${isAdmin ? 'primary' : 'success'}`}
                 style={{ border: 'none', cursor: 'pointer' }}
-                onClick={() => setTab('profile')}
+                onClick={() => navigateTab('profile')}
                 title="点击查看个人账号与修改密码"
               >
                 <UserCircle size={14} />
@@ -534,7 +706,7 @@ export function App() {
             </button>
 
             {/* Sign Out */}
-            {authenticated && !showAuthModal && (
+            {authenticated && (
               <button
                 type="button"
                 className="m3-icon-btn"
@@ -562,19 +734,13 @@ export function App() {
                     filter: 'drop-shadow(0 4px 10px rgba(15, 23, 42, 0.16))',
                   }}
                 />
-                <div style={{ fontWeight: 600 }}>
-                  {showAuthModal
-                    ? needsSetupGate
-                      ? '请先完成系统管理员账号初始化…'
-                      : '等待账号身份验证…'
-                    : '正在连接 Nyan-Desk-Service 遥测接口…'}
-                </div>
+                <div style={{ fontWeight: 600 }}>正在连接 Nyan-Desk-Service 遥测接口…</div>
               </div>
             </div>
           ) : (
             <>
               {tab === 'overview' && (
-                <OverviewPage data={overview} user={currentUser} onNavigate={setTab} />
+                <OverviewPage data={overview} user={currentUser} onNavigate={navigateTab} />
               )}
               {tab === 'peers' && (
                 <PeersPage
@@ -640,7 +806,7 @@ export function App() {
               key={item.id}
               type="button"
               className={`m3-mobile-nav-btn ${active ? 'active' : ''}`}
-              onClick={() => setTab(item.id)}
+              onClick={() => navigateTab(item.id)}
             >
               <span className="m3-mobile-nav-pill">
                 <Icon size={20} />
@@ -650,17 +816,6 @@ export function App() {
           );
         })}
       </nav>
-
-      {/* Setup / Login Gate */}
-      {showAuthModal && (
-        <LoginDialog
-          setupRequired={needsSetupGate}
-          legacyTokenEnabled={legacyTokenEnabled}
-          onSetupAdmin={handleSetupAdmin}
-          onLoginPassword={handleLoginPassword}
-          onLoginToken={handleLoginToken}
-        />
-      )}
 
       {/* M3 Snackbar */}
       {snack && (

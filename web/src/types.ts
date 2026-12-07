@@ -29,6 +29,9 @@ export interface ServerEndpointsInfo {
   admin_auth_enabled: boolean;
   tls_enabled?: boolean;
   tls_cert_fingerprint?: string;
+  config_file_path?: string | null;
+  database_path?: string | null;
+  database_engine?: string | null;
 }
 
 export interface AccountsSummary {
@@ -142,6 +145,7 @@ export interface AuthStatusResponse {
   setup_required: boolean;
   legacy_token_enabled: boolean;
   account_count: number;
+  version?: string;
   user: AuthUser | null;
 }
 
@@ -205,6 +209,10 @@ export interface ConfigResponse {
   relay_max_mbps_per_session: number;
   peer_ttl_secs: number;
   punch_timeout_ms: number;
+  config_file_path?: string | null;
+  database_path: string;
+  database_engine: string;
+  persisted_to_config: boolean;
 }
 
 export interface UpdateConfigRequest {

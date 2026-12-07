@@ -1,6 +1,6 @@
 # Nyan-Desk-Service
 
-基于 **Rust + Tokio + Axum** 实现的高性能 **Nyan-Desk** 信令注册、NAT 类型探测、P2P UDP 打洞协调、加密 TCP 中继转发服务端，内置基于 **React + TypeScript + Material Design 3 (Material You)** 设计的单二进制管理控制台。
+基于 **Rust + Tokio + Axum + SQLite** 实现的高性能 **Nyan-Desk** 信令注册、NAT 类型探测、P2P UDP 打洞协调、加密 TCP 中继转发服务端，内置基于 **React + TypeScript + Material Design 3 (Material You)** 设计的单二进制管理控制台。
 
 ## 核心能力
 
@@ -15,24 +15,40 @@
 - **高吞吐端到端加密 TCP 中继转发（TCP `19530`）**
   - 40 字节二进制握手配对（`NYRL` + 角色 + 32 字节 hex `session_token`），128 KB 全双工异步透传缓冲区，服务端完全不接触明文画面与键鼠数据（保留两端 ECDH-P256 + AES-256-GCM 端到端加密）。
   - 支持最大并发会话数、100ms 平滑子窗口单会话限速、空闲超时回收、实时双向流量追踪与管理员强制断开。
-- **内置 Material Design 3 管理控制台 & REST / SSE API（HTTP `127.0.0.1:19531`）**
+- **TOML 配置文件管理（`config.toml`）**
+  - 首次启动自动在当前目录生成带完整中文注释的 `config.toml`（分段结构 `[server]`、`[database]`、`[auth]`、`[tls]`、`[relay]`、`[logging]`，同时兼容旧版平铺格式），后续启动自动加载同目录或可执行文件目录的 `config.toml`。
+  - 支持通过 `--config <路径>` / `NYAN_CONFIG` 指定配置文件，通过 `--init-config` 单独生成模板；CLI 参数与环境变量优先级高于配置文件。
+  - 在 Web 管理后台修改「参数热配置」后，立即热生效并保留原注释自动写回 `config.toml`。
+- **内嵌 SQLite 3 (WAL) 数据库持久化（`nyan-desk.db`）**
+  - 通过 `rusqlite (bundled)` 静态内嵌 SQLite 3，保持单二进制零外部 DLL 依赖，启用 WAL 模式与外键约束。
+  - 完整持久化 **管理员/普通成员账号**、**Web 与客户端登录会话（服务重启免重新登录）**、**ACL 安全封禁名单** 与 **结构化审计日志**。
+  - 检测到历史 `nyan-accounts.json` 且数据库尚无账号时，启动自动无感迁移导入 SQLite。
+- **内置 Material Design 3 管理控制台 & 独立登录页面（HTTP/HTTPS `127.0.0.1:19531`）**
   - 通过 `rust-embed` 将 React + TypeScript 前端静态打包进单一可执行文件，零外部 CDN 依赖（支持纯内网环境）。
-  - **Material You 动态主题**：4 套动态色板（海洋蓝 / 霓虹紫 / 翡翠青 / 珊瑚绯）× 浅色/深色模式一键切换。
-  - **五大管理视图**：
-    1. **运行总览**：在线设备、活跃中继容量、P2P 打洞成功率、实时转发速率、近 2 分钟交互式 SVG 遥测趋势图、NAT 分布与端口状态。
-    2. **在线设备**：实时搜索与 NAT 筛选、设备码一键复制、强制踢下线、一键封禁设备码或 IP。
-    3. **中继与配对**：活跃中继通道双向实时流量监控与强制断开、待配对房间状态监控。
-    4. **安全与日志**：200 条结构化实时审计事件流（SSE 1.5s 推送）与 ACL 黑名单管理。
-    5. **参数热配置**：无需重启服务端，在线热更新并发上限、单会话带宽限速、空闲超时、设备 TTL 与打洞超时。
+  - **独立全屏登录与初始化页面（`/login`、`/setup`）**：未登录或首次初始化管理员时直接呈现独立分屏 Material 3 认证页面（支持密码显示切换、动态主题色/明暗切换与登录后自动跳回目标页）。
+  - **双角色工作台（管理员 / 普通成员）**：管理员管理全局设备、中继、普通成员账号、安全 ACL 与参数热配置；普通成员进入个人工作台管理名下在线设备、中继与个人资料。
   - **接口清单**：
-    - `GET /`：Material Design 3 管理控制台（SPA）
+    - `GET /`、`GET /login`、`GET /setup`：Material Design 3 管理控制台（SPA）
     - `GET /health`、`GET /stats`：健康探针与 JSON 指标快照
+    - `GET /api/admin/auth/status`、`POST /api/admin/auth/setup`、`POST /api/admin/auth/login`、`POST /api/admin/auth/logout`、`GET/PUT /api/admin/auth/me`
     - `GET /api/admin/overview`、`GET /api/admin/stream`：全量状态与 SSE 实时推送
     - `GET /api/admin/peers`、`POST /api/admin/peers/{device_id}/kick`
     - `GET /api/admin/relays`、`POST /api/admin/relays/{token}/kick`
+    - `GET/POST /api/admin/accounts`、`PUT/DELETE /api/admin/accounts/{id}`
     - `POST /api/admin/acl/block`、`POST /api/admin/acl/unblock`
     - `GET /api/admin/config`、`PUT /api/admin/config`
-    - `GET /api/admin/auth/status`、`POST /api/admin/auth/login`
+
+## 配置文件示例
+
+参考项目根目录的 [config.example.toml](config.example.toml)，也可执行：
+
+```powershell
+# 生成默认带注释的 config.toml
+.\target\release\nyan-desk-service.exe --init-config
+
+# 指定配置文件与 SQLite 数据库路径启动
+.\target\release\nyan-desk-service.exe --config .\config.toml --database .\nyan-desk.db
+```
 
 ## 快速开始（统一使用 npm 命令）
 
@@ -48,10 +64,10 @@
 | `npm run build:web` | 仅执行前端 TypeScript 检查与 Vite 生产打包 |
 | `npm run build:server` | 仅构建 Rust `release` 服务端二进制 |
 | `npm run build:debug` | 构建前端与 Rust `debug` 服务端 |
-| `npm run start` | 启动已编译的 `release` 单文件服务端（若尚未编译则自动先构建） |
-| `npm test` | **全量测试**：前端 `tsc -b` 类型检查 + Rust 全量集成测试（`cargo test`） |
+| `npm run start` | 启动已编译的 `release` 单文件服务端（首次自动生成 `config.toml` 与 `nyan-desk.db`） |
+| `npm test` | **全量测试**：前端 `tsc -b` 类型检查 + Rust 集成测试 |
 | `npm run test:rust` | 仅运行 Rust 集成测试 |
-| `npm run check` / `npm run lint` | 前端 TypeScript 检查 + Rust `cargo clippy --all-targets -- -D warnings` |
+| `npm run check` / `npm run lint` | 前端 TypeScript 检查 + Rust `cargo clippy` 静态检查 |
 | `npm run clean` | 清理 `web/dist` 与 Rust `target/` 构建产物 |
 
 ### 常用示例
@@ -62,17 +78,12 @@ cd Nyan-Desk-Service
 # 1. 首次安装依赖（若已安装则跳过）
 npm run setup
 
-# 2. 启动全栈开发模式（前端 http://localhost:5173 + 后端 http://127.0.0.1:19531）
+# 2. 启动全栈开发模式（首次自动生成 config.toml 与 nyan-desk.db）
 npm run dev
 
-# 3. 带参数透传启动开发模式（支持 --admin-username、--admin-password、--metrics-bind 等全部服务端参数）
-npm run dev -- --admin-username "admin" --admin-password "dev-secret" --metrics-bind "127.0.0.1:19600"
+# 3. 使用自定义配置文件与参数覆盖启动
+npm run start -- --config ./config.toml --database ./data/nyan-desk.db --metrics-bind "127.0.0.1:19531"
 
-# 4. 运行静态检查与全量集成测试
-npm run check
-npm test
-
-# 5. 构建并运行生产级单文件服务
+# 4. 构建生产级单文件服务
 npm run build
-npm run start -- --admin-username "admin" --admin-password "my-admin-password"
 ```

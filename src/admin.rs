@@ -102,6 +102,10 @@ struct ConfigResponse {
     relay_max_mbps_per_session: u32,
     peer_ttl_secs: u64,
     punch_timeout_ms: u32,
+    config_file_path: Option<String>,
+    database_path: String,
+    database_engine: String,
+    persisted_to_config: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -433,6 +437,7 @@ async fn handle_auth_status(
         "setup_required": setup_required,
         "legacy_token_enabled": legacy_token_enabled,
         "account_count": state.accounts.account_count(),
+        "version": env!("CARGO_PKG_VERSION"),
         "user": user,
     }))
 }
@@ -839,7 +844,7 @@ async fn handle_acl_block(
     match req.kind.as_str() {
         "device" => {
             let norm: String = val.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-            state.blocked_devices.insert(norm.clone());
+            state.block_device(&norm);
             let _ = state.kick_peer(&norm);
             state.push_event("warn", "security", format!("已将设备码 {} 加入封禁名单", norm));
             Json(ActionResponse {
@@ -849,7 +854,7 @@ async fn handle_acl_block(
             .into_response()
         }
         "ip" => {
-            state.blocked_ips.insert(val.clone());
+            state.block_ip(&val);
             let to_kick: Vec<String> = state
                 .peers
                 .iter()
@@ -891,8 +896,8 @@ async fn handle_acl_unblock(
 
     let val = req.value.trim();
     let removed = match req.kind.as_str() {
-        "device" => state.blocked_devices.remove(val).is_some(),
-        "ip" => state.blocked_ips.remove(val).is_some(),
+        "device" => state.unblock_device(val),
+        "ip" => state.unblock_ip(val),
         _ => false,
     };
     if removed {
@@ -931,6 +936,19 @@ async fn handle_get_config(
         relay_max_mbps_per_session: rt.relay_max_mbps_per_session,
         peer_ttl_secs: rt.peer_ttl_secs,
         punch_timeout_ms: rt.punch_timeout_ms,
+        config_file_path: state
+            .config
+            .config_file_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+        database_path: state.db.display_path(),
+        database_engine: state.db.engine_label(),
+        persisted_to_config: state
+            .config
+            .config_file_path
+            .as_ref()
+            .map(|p| p.exists())
+            .unwrap_or(false),
     })
     .into_response()
 }
@@ -963,7 +981,7 @@ async fn handle_update_config(
     if let Some(v) = req.punch_timeout_ms {
         rt.punch_timeout_ms = v.clamp(800, 15000);
     }
-    state.update_runtime_config(rt.clone());
+    let persisted = state.update_runtime_config(rt.clone());
 
     Json(ConfigResponse {
         max_relay_sessions: rt.max_relay_sessions,
@@ -971,6 +989,14 @@ async fn handle_update_config(
         relay_max_mbps_per_session: rt.relay_max_mbps_per_session,
         peer_ttl_secs: rt.peer_ttl_secs,
         punch_timeout_ms: rt.punch_timeout_ms,
+        config_file_path: state
+            .config
+            .config_file_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+        database_path: state.db.display_path(),
+        database_engine: state.db.engine_label(),
+        persisted_to_config: persisted,
     })
     .into_response()
 }

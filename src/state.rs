@@ -1,5 +1,6 @@
 use crate::accounts::{AccountRole, AccountStore, AccountsSummary};
-use crate::config::ServerConfig;
+use crate::config::{persist_runtime_values_to_toml, ServerConfig};
+use crate::db::Database;
 use crate::protocol::{AccountPeerItem, NatType, ServerSignal};
 use anyhow::Result;
 use chrono::Utc;
@@ -12,10 +13,11 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
-use tracing::debug;
+use tracing::{debug, warn};
 
 const MAX_HISTORY_POINTS: usize = 60;
 const MAX_AUDIT_EVENTS: usize = 200;
+const MAX_PERSISTED_AUDIT_EVENTS: usize = 2000;
 
 #[derive(Debug)]
 pub struct PeerRecord {
@@ -198,6 +200,12 @@ pub struct ServerEndpointsInfo {
     pub admin_auth_enabled: bool,
     pub tls_enabled: bool,
     pub tls_cert_fingerprint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_file_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub database_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub database_engine: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -225,11 +233,13 @@ pub struct AdminOverviewPayload {
 
 pub struct AppState {
     pub config: ServerConfig,
+    pub db: Arc<Database>,
     pub runtime: RwLock<RuntimeConfig>,
     pub accounts: AccountStore,
     pub started_at: Instant,
     pub next_conn_id: AtomicU64,
     pub next_event_id: AtomicU64,
+    audit_write_count: AtomicU64,
     pub peers: DashMap<String, PeerRecord>,
     pub relay_rooms: DashMap<String, RelayRoom>,
     pub active_relays: DashMap<String, ActiveRelayRecord>,
@@ -250,16 +260,41 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(config: ServerConfig) -> Result<Arc<Self>> {
-        let accounts_path = if config.accounts_file.trim().is_empty() {
+        let db_path = if config.database_path.trim().is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(config.database_path.trim()))
+        };
+        let db = Arc::new(Database::open(db_path.as_deref())?);
+
+        let legacy_accounts_path = if config.accounts_file.trim().is_empty() {
             None
         } else {
             Some(PathBuf::from(config.accounts_file.trim()))
         };
         let accounts = AccountStore::load_or_init(
-            accounts_path,
+            Arc::clone(&db),
+            legacy_accounts_path,
             &config.admin_username,
             &config.admin_password,
         )?;
+
+        let (persisted_blocked_devices, persisted_blocked_ips) = db.load_acl_blocks()?;
+        let blocked_devices = DashSet::new();
+        for d in persisted_blocked_devices {
+            blocked_devices.insert(d);
+        }
+        let blocked_ips = DashSet::new();
+        for ip in persisted_blocked_ips {
+            blocked_ips.insert(ip);
+        }
+
+        let persisted_events = db.load_recent_audit_events(MAX_AUDIT_EVENTS)?;
+        let max_event_id = persisted_events.iter().map(|e| e.id).max().unwrap_or(0);
+        let mut initial_events = VecDeque::with_capacity(MAX_AUDIT_EVENTS);
+        for ev in persisted_events {
+            initial_events.push_back(ev);
+        }
 
         let signal_port = config.signal_port as u64;
         let relay_port = config.relay_port as u64;
@@ -272,18 +307,21 @@ impl AppState {
             peer_ttl_secs: config.peer_ttl_secs,
             punch_timeout_ms: config.punch_timeout_ms,
         };
+        let db_engine = db.engine_label();
         let state = Arc::new(Self {
             config,
+            db,
             runtime: RwLock::new(runtime),
             accounts,
             started_at: Instant::now(),
             next_conn_id: AtomicU64::new(1),
-            next_event_id: AtomicU64::new(1),
+            next_event_id: AtomicU64::new(max_event_id.saturating_add(1)),
+            audit_write_count: AtomicU64::new(0),
             peers: DashMap::new(),
             relay_rooms: DashMap::new(),
             active_relays: DashMap::new(),
-            blocked_devices: DashSet::new(),
-            blocked_ips: DashSet::new(),
+            blocked_devices,
+            blocked_ips,
             metrics: ServiceMetrics::default(),
             actual_signal_port: AtomicU64::new(signal_port),
             actual_relay_port: AtomicU64::new(relay_port),
@@ -291,12 +329,16 @@ impl AppState {
             actual_stun_secondary_port: AtomicU64::new(stun_s),
             tls_fingerprint: RwLock::new(String::new()),
             history: RwLock::new(VecDeque::with_capacity(MAX_HISTORY_POINTS)),
-            events: RwLock::new(VecDeque::with_capacity(MAX_AUDIT_EVENTS)),
+            events: RwLock::new(initial_events),
             last_sample_bytes: AtomicU64::new(0),
             last_sample_stun: AtomicU64::new(0),
             current_bps: AtomicU64::new(0),
         });
-        state.push_event("info", "config", "Nyan-Desk-Service 后台引擎已启动");
+        state.push_event(
+            "info",
+            "config",
+            format!("Nyan-Desk-Service 后台引擎已启动（{db_engine}）"),
+        );
         Ok(state)
     }
 
@@ -304,12 +346,81 @@ impl AppState {
         self.runtime.read().unwrap().clone()
     }
 
-    pub fn update_runtime_config(&self, updated: RuntimeConfig) {
+    /// Hot-reloads runtime parameters in memory and persists them back to `config.toml`
+    /// if a TOML config file is attached. Returns `true` if persisted to TOML.
+    pub fn update_runtime_config(&self, updated: RuntimeConfig) -> bool {
         {
             let mut guard = self.runtime.write().unwrap();
-            *guard = updated;
+            *guard = updated.clone();
         }
-        self.push_event("success", "config", "运行期服务端参数已热更新");
+        let persisted = if let Some(ref path) = self.config.config_file_path {
+            if path.exists() {
+                match persist_runtime_values_to_toml(
+                    path,
+                    updated.max_relay_sessions,
+                    updated.relay_idle_timeout_secs,
+                    updated.relay_max_mbps_per_session,
+                    updated.peer_ttl_secs,
+                    updated.punch_timeout_ms,
+                ) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        warn!(path = %path.display(), error = %err, "Failed to persist runtime config to TOML");
+                        false
+                    }
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if persisted {
+            self.push_event("success", "config", "运行期服务端参数已热更新并同步保存至 TOML 配置文件");
+        } else {
+            self.push_event("success", "config", "运行期服务端参数已热更新");
+        }
+        persisted
+    }
+
+    pub fn block_device(&self, norm_device_id: &str) {
+        self.blocked_devices.insert(norm_device_id.to_string());
+        if let Err(err) =
+            self.db
+                .insert_acl_block("device", norm_device_id, Utc::now().timestamp_millis())
+        {
+            warn!(error = %err, "Failed to persist blocked device to SQLite");
+        }
+    }
+
+    pub fn block_ip(&self, ip: &str) {
+        self.blocked_ips.insert(ip.to_string());
+        if let Err(err) = self
+            .db
+            .insert_acl_block("ip", ip, Utc::now().timestamp_millis())
+        {
+            warn!(error = %err, "Failed to persist blocked IP to SQLite");
+        }
+    }
+
+    pub fn unblock_device(&self, device_id: &str) -> bool {
+        let removed = self.blocked_devices.remove(device_id).is_some();
+        if removed {
+            if let Err(err) = self.db.delete_acl_block("device", device_id) {
+                warn!(error = %err, "Failed to remove blocked device from SQLite");
+            }
+        }
+        removed
+    }
+
+    pub fn unblock_ip(&self, ip: &str) -> bool {
+        let removed = self.blocked_ips.remove(ip).is_some();
+        if removed {
+            if let Err(err) = self.db.delete_acl_block("ip", ip) {
+                warn!(error = %err, "Failed to remove blocked IP from SQLite");
+            }
+        }
+        removed
     }
 
     pub fn signal_port(&self) -> u16 {
@@ -498,12 +609,26 @@ impl AppState {
     }
 
     pub fn push_event(&self, level: &str, category: &str, message: impl Into<String>) {
-        let ev = AuditEvent {
-            id: self.next_event_id.fetch_add(1, Ordering::Relaxed),
-            timestamp_ms: Utc::now().timestamp_millis(),
-            level: level.to_string(),
-            category: category.to_string(),
-            message: message.into(),
+        let msg = message.into();
+        let now_ms = Utc::now().timestamp_millis();
+        let ev = match self.db.insert_audit_event(now_ms, level, category, &msg) {
+            Ok(persisted) => {
+                let writes = self.audit_write_count.fetch_add(1, Ordering::Relaxed) + 1;
+                if writes.is_multiple_of(100) {
+                    let _ = self.db.prune_audit_events(MAX_PERSISTED_AUDIT_EVENTS);
+                }
+                persisted
+            }
+            Err(err) => {
+                warn!(error = %err, "Failed to persist audit event to SQLite");
+                AuditEvent {
+                    id: self.next_event_id.fetch_add(1, Ordering::Relaxed),
+                    timestamp_ms: now_ms,
+                    level: level.to_string(),
+                    category: category.to_string(),
+                    message: msg,
+                }
+            }
         };
         if let Ok(mut guard) = self.events.write() {
             guard.push_front(ev);
@@ -692,7 +817,7 @@ impl AppState {
             .unwrap_or_default()
     }
 
-    fn server_endpoints_info(&self) -> ServerEndpointsInfo {
+    fn server_endpoints_info(&self, include_storage_meta: bool) -> ServerEndpointsInfo {
         let rt = self.runtime_config();
         ServerEndpointsInfo {
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -707,6 +832,24 @@ impl AppState {
             admin_auth_enabled: !self.config.admin_token.is_empty() || self.accounts.has_admin(),
             tls_enabled: !self.tls_fingerprint.read().unwrap().is_empty(),
             tls_cert_fingerprint: self.tls_fingerprint.read().unwrap().clone(),
+            config_file_path: if include_storage_meta {
+                self.config
+                    .config_file_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+            } else {
+                None
+            },
+            database_path: if include_storage_meta {
+                Some(self.db.display_path())
+            } else {
+                None
+            },
+            database_engine: if include_storage_meta {
+                Some(self.db.engine_label())
+            } else {
+                None
+            },
         }
     }
 
@@ -738,7 +881,7 @@ impl AppState {
         AdminOverviewPayload {
             viewer_role: AccountRole::Admin,
             stats: self.snapshot(),
-            server: self.server_endpoints_info(),
+            server: self.server_endpoints_info(true),
             accounts_summary: Some(self.accounts.summary()),
             nat_breakdown: nat,
             history: self.history_points(),
@@ -777,7 +920,7 @@ impl AppState {
                 total_rejected_auths: 0,
                 current_bps: 0,
             },
-            server: self.server_endpoints_info(),
+            server: self.server_endpoints_info(false),
             accounts_summary: None,
             nat_breakdown: nat,
             history: Vec::new(),

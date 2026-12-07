@@ -1057,15 +1057,15 @@ async fn test_tls_self_signed_signaling_and_https_admin() {
 
 #[tokio::test]
 async fn test_accounts_roles_client_login_and_rbac_isolation() {
-    let temp_file = std::env::temp_dir().join(format!(
-        "nyan_test_accounts_{}.json",
+    let temp_db = std::env::temp_dir().join(format!(
+        "nyan_test_accounts_{}.db",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
     ));
     let mut cfg = test_config();
-    cfg.accounts_file = temp_file.to_string_lossy().into_owned();
+    cfg.database_path = temp_db.to_string_lossy().into_owned();
     let svc = start_service(cfg.clone()).await.unwrap();
     let addr = svc.metrics_addr.unwrap();
 
@@ -1356,13 +1356,24 @@ async fn test_accounts_roles_client_login_and_rbac_isolation() {
 
     svc.shutdown().await;
 
-    // 9. Restart service from the same accounts_file -> verify persistence!
+    // 9. Restart service from the same SQLite database -> verify account & session persistence!
     let svc2 = start_service(cfg).await.unwrap();
     let addr2 = svc2.metrics_addr.unwrap();
     let (_, _, body_st2) = http_request(addr2, "GET", "/api/admin/auth/status", None, None).await;
     let st2_json: serde_json::Value = serde_json::from_str(&body_st2).unwrap();
     assert_eq!(st2_json["setup_required"], false);
     assert_eq!(st2_json["account_count"], 3);
+
+    // Admin web session issued before restart MUST still be valid via SQLite!
+    let (st_sess_survive, _, _) = http_request(
+        addr2,
+        "GET",
+        "/api/admin/overview",
+        Some(&admin_web_token),
+        None,
+    )
+    .await;
+    assert!(st_sess_survive.contains("200 OK"));
 
     let (st_login2, _, _) = http_request(
         addr2,
@@ -1375,7 +1386,9 @@ async fn test_accounts_roles_client_login_and_rbac_isolation() {
     assert!(st_login2.contains("200 OK"));
 
     svc2.shutdown().await;
-    let _ = std::fs::remove_file(&temp_file);
+    let _ = std::fs::remove_file(&temp_db);
+    let _ = std::fs::remove_file(format!("{}-wal", temp_db.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", temp_db.display()));
 }
 
 #[tokio::test]
@@ -1716,6 +1729,325 @@ async fn test_same_account_connect_issues_auth_token_across_p2p_and_relay_fallba
         }
         other => panic!("Expected RelayReady for cross-account client, got {other:?}"),
     }
+
+    svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_toml_config_loading_and_hot_reload_persistence() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let test_dir = std::env::temp_dir().join(format!("nyan_toml_cfg_test_{unique}"));
+    std::fs::create_dir_all(&test_dir).unwrap();
+    let cfg_path = test_dir.join("config.toml");
+
+    // 1. Write default annotated TOML config template & verify parsing + relative DB resolution
+    ServerConfig::write_default_toml(&cfg_path).unwrap();
+    let mut cfg = ServerConfig::from_toml_file(&cfg_path).unwrap();
+    assert_eq!(cfg.signal_port, 19528);
+    assert_eq!(cfg.relay_port, 19530);
+    assert_eq!(cfg.max_relay_sessions, 256);
+    assert!(cfg.database_path.ends_with("nyan-desk.db"));
+    assert!(cfg.config_file_path.is_some());
+
+    // Bind ephemeral ports for testing while keeping config_file_path and SQLite DB in test_dir
+    cfg.bind_addr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    cfg.signal_port = 0;
+    cfg.stun_primary_port = 0;
+    cfg.stun_secondary_port = 0;
+    cfg.relay_port = 0;
+    cfg.metrics_bind = "127.0.0.1:0".to_string();
+
+    let svc = start_service(cfg).await.unwrap();
+    let addr = svc.metrics_addr.unwrap();
+
+    // 2. GET /api/admin/config exposes TOML config path & SQLite engine metadata
+    let (st_get, _, body_get) = http_request(addr, "GET", "/api/admin/config", None, None).await;
+    assert!(st_get.contains("200 OK"), "get={st_get}");
+    let get_json: serde_json::Value = serde_json::from_str(&body_get).unwrap();
+    assert!(get_json["config_file_path"]
+        .as_str()
+        .unwrap_or("")
+        .ends_with("config.toml"));
+    assert!(get_json["database_engine"]
+        .as_str()
+        .unwrap_or("")
+        .contains("SQLite"));
+
+    // 3. PUT /api/admin/config hot-reloads & persists values back into config.toml
+    let (st_put, _, body_put) = http_request(
+        addr,
+        "PUT",
+        "/api/admin/config",
+        None,
+        Some(r#"{"max_relay_sessions":512,"relay_max_mbps_per_session":80,"peer_ttl_secs":60,"punch_timeout_ms":3600}"#),
+    )
+    .await;
+    assert!(st_put.contains("200 OK"), "put={st_put}");
+    let put_json: serde_json::Value = serde_json::from_str(&body_put).unwrap();
+    assert_eq!(put_json["persisted_to_config"], true);
+    assert_eq!(put_json["max_relay_sessions"], 512);
+    assert_eq!(put_json["relay_max_mbps_per_session"], 80);
+
+    svc.shutdown().await;
+
+    // 4. Reload TOML file and verify new values were persisted while comments remain intact
+    let raw_toml = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(raw_toml.contains("# Nyan-Desk-Service 配置文件"));
+    let reloaded = ServerConfig::from_toml_file(&cfg_path).unwrap();
+    assert_eq!(reloaded.max_relay_sessions, 512);
+    assert_eq!(reloaded.relay_max_mbps_per_session, 80);
+    assert_eq!(reloaded.peer_ttl_secs, 60);
+    assert_eq!(reloaded.punch_timeout_ms, 3600);
+
+    // 5. Legacy flat TOML format still parses cleanly
+    let legacy = ServerConfig::from_toml_str(
+        r#"
+        bind_addr = "127.0.0.1"
+        signal_port = 29528
+        relay_port = 29530
+        database_path = "legacy.db"
+        max_relay_sessions = 128
+        "#,
+    )
+    .unwrap();
+    assert_eq!(legacy.signal_port, 29528);
+    assert_eq!(legacy.relay_port, 29530);
+    assert_eq!(legacy.database_path, "legacy.db");
+    assert_eq!(legacy.max_relay_sessions, 128);
+
+    let _ = std::fs::remove_dir_all(&test_dir);
+}
+
+#[tokio::test]
+async fn test_sqlite_persists_sessions_acl_audit_and_migrates_legacy_json() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let test_dir = std::env::temp_dir().join(format!("nyan_sqlite_persist_{unique}"));
+    std::fs::create_dir_all(&test_dir).unwrap();
+    let db_path = test_dir.join("nyan-desk.db");
+    let legacy_json_path = test_dir.join("nyan-accounts.json");
+
+    // 1. Seed a legacy JSON file with one admin and one member
+    let salt = "0123456789abcdef0123456789abcdef";
+    let admin_dk = hex::encode(nyan_desk_service::accounts::pbkdf2_hmac_sha256(
+        b"AdminLegacy123",
+        salt.as_bytes(),
+        20_000,
+    ));
+    let member_dk = hex::encode(nyan_desk_service::accounts::pbkdf2_hmac_sha256(
+        b"MemberLegacy123",
+        salt.as_bytes(),
+        20_000,
+    ));
+    let legacy_json = serde_json::json!({
+        "version": 1,
+        "accounts": [
+            {
+                "id": "acc_legacy_admin",
+                "username": "legacyadmin",
+                "display_name": "迁移管理员",
+                "role": "admin",
+                "password_salt": salt,
+                "password_hash": admin_dk,
+                "password_iterations": 20000,
+                "enabled": true,
+                "created_at_ms": 1700000000000i64,
+                "updated_at_ms": 1700000000000i64,
+                "last_login_at_ms": null
+            },
+            {
+                "id": "acc_legacy_member",
+                "username": "legacymember",
+                "display_name": "迁移成员",
+                "role": "member",
+                "password_salt": salt,
+                "password_hash": member_dk,
+                "password_iterations": 20000,
+                "enabled": true,
+                "created_at_ms": 1700000000001i64,
+                "updated_at_ms": 1700000000001i64,
+                "last_login_at_ms": null
+            }
+        ]
+    });
+    std::fs::write(
+        &legacy_json_path,
+        serde_json::to_string_pretty(&legacy_json).unwrap(),
+    )
+    .unwrap();
+
+    let mut cfg = test_config();
+    cfg.database_path = db_path.to_string_lossy().into_owned();
+    cfg.accounts_file = legacy_json_path.to_string_lossy().into_owned();
+
+    // 2. First startup migrates JSON accounts into SQLite
+    let svc1 = start_service(cfg.clone()).await.unwrap();
+    let addr1 = svc1.metrics_addr.unwrap();
+
+    // Admin logs in via Web API -> obtains persisted Web session token
+    let (st_al, _, body_al) = http_request(
+        addr1,
+        "POST",
+        "/api/admin/auth/login",
+        None,
+        Some(r#"{"username":"legacyadmin","password":"AdminLegacy123"}"#),
+    )
+    .await;
+    assert!(st_al.contains("200 OK"), "admin login={st_al} {body_al}");
+    let admin_token = serde_json::from_str::<serde_json::Value>(&body_al).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Member logs in via Signaling -> obtains persisted Client session token
+    let mut mem_sig = TcpStream::connect(svc1.signal_addr).await.unwrap();
+    send_signal(
+        &mut mem_sig,
+        &ClientSignal::AccountLogin {
+            username: "legacymember".into(),
+            password: "MemberLegacy123".into(),
+        },
+    )
+    .await;
+    let member_client_token = match recv_signal(&mut mem_sig).await {
+        ServerSignal::AccountLoginAck {
+            ok, session_token, ..
+        } => {
+            assert!(ok);
+            session_token.unwrap()
+        }
+        other => panic!("Unexpected: {other:?}"),
+    };
+
+    // Admin blocks a device & an IP (persisted in SQLite acl_blocks + audit_events)
+    let (st_b1, _, _) = http_request(
+        addr1,
+        "POST",
+        "/api/admin/acl/block",
+        Some(&admin_token),
+        Some(r#"{"kind":"device","value":"987654321"}"#),
+    )
+    .await;
+    assert!(st_b1.contains("200 OK"));
+    let (st_b2, _, _) = http_request(
+        addr1,
+        "POST",
+        "/api/admin/acl/block",
+        Some(&admin_token),
+        Some(r#"{"kind":"ip","value":"203.0.113.9"}"#),
+    )
+    .await;
+    assert!(st_b2.contains("200 OK"));
+
+    svc1.shutdown().await;
+
+    // Remove the legacy JSON completely so restart relies strictly on SQLite
+    let _ = std::fs::remove_file(&legacy_json_path);
+    cfg.accounts_file.clear();
+
+    // 3. Restart service using only SQLite database
+    let svc2 = start_service(cfg).await.unwrap();
+    let addr2 = svc2.metrics_addr.unwrap();
+
+    // Persisted admin web token still works without logging in again
+    let (st_ov, _, body_ov) = http_request(
+        addr2,
+        "GET",
+        "/api/admin/overview",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert!(st_ov.contains("200 OK"), "ov={st_ov}");
+    let ov: serde_json::Value = serde_json::from_str(&body_ov).unwrap();
+    assert_eq!(ov["blocked_devices"], serde_json::json!(["987654321"]));
+    assert_eq!(ov["blocked_ips"], serde_json::json!(["203.0.113.9"]));
+    let events_str = ov["recent_events"].to_string();
+    assert!(
+        events_str.contains("987654321") && events_str.contains("203.0.113.9"),
+        "expected persisted audit events after restart, got: {events_str}"
+    );
+
+    // Persisted client session token still works on signaling, while blocked device is still rejected
+    let mut mem_sig2 = TcpStream::connect(svc2.signal_addr).await.unwrap();
+    send_signal(
+        &mut mem_sig2,
+        &ClientSignal::Register {
+            device_id: "987654321".into(),
+            host_name: "BlockedPC".into(),
+            host_enabled: true,
+            tcp_listen_port: 19527,
+            local_ips: vec!["127.0.0.1".into()],
+            udp_local_port: 44001,
+            public_udp_addr: None,
+            nat_type: NatType::OpenOrCone,
+            account_token: Some(member_client_token.clone()),
+        },
+    )
+    .await;
+    match recv_signal(&mut mem_sig2).await {
+        ServerSignal::RegisterAck { ok, error, .. } => {
+            assert!(!ok);
+            assert!(error.unwrap_or_default().contains("封禁"));
+        }
+        other => panic!("Expected blocked RegisterAck, got {other:?}"),
+    }
+
+    // Unblocked device with the persisted client token succeeds immediately without re-login!
+    send_signal(
+        &mut mem_sig2,
+        &ClientSignal::Register {
+            device_id: "112233445".into(),
+            host_name: "AllowedPC".into(),
+            host_enabled: true,
+            tcp_listen_port: 19527,
+            local_ips: vec!["127.0.0.1".into()],
+            udp_local_port: 44002,
+            public_udp_addr: None,
+            nat_type: NatType::OpenOrCone,
+            account_token: Some(member_client_token),
+        },
+    )
+    .await;
+    match recv_signal(&mut mem_sig2).await {
+        ServerSignal::RegisterAck {
+            ok,
+            account_username,
+            ..
+        } => {
+            assert!(ok);
+            assert_eq!(account_username.as_deref(), Some("legacymember"));
+        }
+        other => panic!("Expected persisted client token RegisterAck, got {other:?}"),
+    }
+
+    svc2.shutdown().await;
+    let _ = std::fs::remove_dir_all(&test_dir);
+}
+
+#[tokio::test]
+async fn test_standalone_login_and_setup_spa_routes() {
+    let svc = start_service(test_config()).await.unwrap();
+    let addr = svc.metrics_addr.unwrap();
+
+    for route in ["/login", "/setup", "/accounts", "/settings"] {
+        let (status, headers, body) = http_request(addr, "GET", route, None, None).await;
+        assert!(status.contains("200 OK"), "route={route} status={status}");
+        assert!(headers.to_lowercase().contains("text/html"));
+        assert!(body.contains("<!doctype html>") || body.contains("<!DOCTYPE html>"));
+    }
+
+    let (st_auth, _, body_auth) =
+        http_request(addr, "GET", "/api/admin/auth/status", None, None).await;
+    assert!(st_auth.contains("200 OK"));
+    let auth_json: serde_json::Value = serde_json::from_str(&body_auth).unwrap();
+    assert_eq!(auth_json["setup_required"], true);
+    assert!(auth_json["version"].as_str().is_some_and(|v| !v.is_empty()));
 
     svc.shutdown().await;
 }

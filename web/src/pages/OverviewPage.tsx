@@ -2,6 +2,7 @@ import {
   Activity,
   ArrowRight,
   Cpu,
+  Database,
   Gauge,
   Globe,
   HardDrive,
@@ -479,6 +480,15 @@ export function OverviewPage({ data, user, onNavigate }: OverviewPageProps) {
               <Lock size={13} />
               {server.tls_enabled ? 'TLS 1.3 已启用' : '明文信令'}
             </span>
+            {server.database_engine && (
+              <span
+                className="m3-pill"
+                title={server.database_path || undefined}
+              >
+                <Database size={13} />
+                {server.database_engine}
+              </span>
+            )}
             {stats.total_rejected_auths > 0 && (
               <span className="m3-pill error">拦截异常鉴权 {stats.total_rejected_auths}</span>
             )}
