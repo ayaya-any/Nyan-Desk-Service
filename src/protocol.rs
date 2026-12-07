@@ -1,3 +1,4 @@
+use crate::accounts::AccountRole;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -70,6 +71,18 @@ pub enum ClientSignal {
         public_udp_addr: Option<String>,
         nat_type: NatType,
         access_key_hash: Option<String>,
+        #[serde(default)]
+        account_token: Option<String>,
+    },
+    AccountLogin {
+        username: String,
+        password: String,
+        #[serde(default)]
+        access_key_hash: Option<String>,
+    },
+    AccountLogout {
+        #[serde(default)]
+        account_token: Option<String>,
     },
     Heartbeat {
         host_enabled: bool,
@@ -109,6 +122,26 @@ pub enum ServerSignal {
         relay_port: u16,
         stun_primary_port: u16,
         stun_secondary_port: u16,
+        #[serde(default)]
+        account_auth_required: bool,
+        #[serde(default)]
+        account_invalid: bool,
+        #[serde(default)]
+        account_username: Option<String>,
+        #[serde(default)]
+        account_display_name: Option<String>,
+    },
+    AccountLoginAck {
+        ok: bool,
+        error: Option<String>,
+        session_token: Option<String>,
+        account_id: Option<String>,
+        username: Option<String>,
+        display_name: Option<String>,
+        role: Option<AccountRole>,
+    },
+    AccountLogoutAck {
+        ok: bool,
     },
     HeartbeatAck {
         server_time_ms: i64,

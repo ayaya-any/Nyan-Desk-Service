@@ -103,7 +103,7 @@ export function SecurityLogsPage({
       {subTab === 'logs' ? (
         <div className="m3-card" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           <div className="m3-chip-row">
-            {(['all', 'peer', 'punch', 'relay', 'security', 'config'] as const).map((cat) => (
+            {(['all', 'account', 'peer', 'punch', 'relay', 'security', 'config'] as const).map((cat) => (
               <button
                 key={cat}
                 type="button"

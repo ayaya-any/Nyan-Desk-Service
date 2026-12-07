@@ -98,6 +98,7 @@ export function eventCategoryLabel(category: string): string {
     relay: '中继转发',
     security: '安全风控',
     config: '系统配置',
+    account: '账号权限',
   };
   return map[category] ?? category;
 }

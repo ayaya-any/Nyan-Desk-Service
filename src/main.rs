@@ -17,7 +17,17 @@ async fn main() -> Result<()> {
         .compact()
         .init();
 
-    let cfg = ServerConfig::load(&args)?;
+    let mut cfg = ServerConfig::load(&args)?;
+    if cfg.accounts_file.trim().is_empty() {
+        let default_path = args
+            .config
+            .as_ref()
+            .and_then(|p| p.parent())
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|dir| dir.join("nyan-accounts.json"))
+            .unwrap_or_else(|| std::path::PathBuf::from("nyan-accounts.json"));
+        cfg.accounts_file = default_path.to_string_lossy().into_owned();
+    }
     let service = start_service(cfg).await?;
 
     info!("Press Ctrl+C to shut down Nyan-Desk-Service gracefully");

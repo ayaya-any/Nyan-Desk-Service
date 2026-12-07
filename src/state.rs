@@ -1,9 +1,12 @@
+use crate::accounts::{AccountRole, AccountStore, AccountsSummary};
 use crate::config::ServerConfig;
 use crate::protocol::{NatType, ServerSignal};
+use anyhow::Result;
 use chrono::Utc;
 use dashmap::{DashMap, DashSet};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -26,6 +29,9 @@ pub struct PeerRecord {
     pub udp_local_port: u16,
     pub public_udp_addr: Option<String>,
     pub nat_type: NatType,
+    pub owner_account_id: Option<String>,
+    pub owner_username: Option<String>,
+    pub owner_display_name: Option<String>,
     pub connected_at_ms: i64,
     pub last_seen: Instant,
     pub signal_tx: mpsc::UnboundedSender<ServerSignal>,
@@ -36,8 +42,12 @@ pub struct RelayRoom {
     pub session_token: String,
     pub host_device_id: String,
     pub host_name: String,
+    pub host_account_id: Option<String>,
+    pub host_username: Option<String>,
     pub client_device_id: String,
     pub client_name: String,
+    pub client_account_id: Option<String>,
+    pub client_username: Option<String>,
     pub created_at: Instant,
     pub created_at_ms: i64,
     pub relay_notified: bool,
@@ -49,8 +59,12 @@ pub struct ActiveRelayRecord {
     pub session_token: String,
     pub host_device_id: String,
     pub host_name: String,
+    pub host_account_id: Option<String>,
+    pub host_username: Option<String>,
     pub client_device_id: String,
     pub client_name: String,
+    pub client_account_id: Option<String>,
+    pub client_username: Option<String>,
     pub host_addr: String,
     pub client_addr: String,
     pub started_at: Instant,
@@ -63,6 +77,7 @@ pub struct ActiveRelayRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeConfig {
     pub access_key: String,
+    pub require_account_auth: bool,
     pub max_relay_sessions: usize,
     pub relay_idle_timeout_secs: u64,
     pub relay_max_mbps_per_session: u32,
@@ -127,6 +142,9 @@ pub struct PeerSummary {
     pub udp_local_port: u16,
     pub public_udp_addr: Option<String>,
     pub nat_type: NatType,
+    pub owner_account_id: Option<String>,
+    pub owner_username: Option<String>,
+    pub owner_display_name: Option<String>,
     pub connected_at_ms: i64,
     pub last_seen_ago_secs: u64,
 }
@@ -136,8 +154,12 @@ pub struct ActiveRelaySummary {
     pub session_token: String,
     pub host_device_id: String,
     pub host_name: String,
+    pub host_account_id: Option<String>,
+    pub host_username: Option<String>,
     pub client_device_id: String,
     pub client_name: String,
+    pub client_account_id: Option<String>,
+    pub client_username: Option<String>,
     pub host_addr: String,
     pub client_addr: String,
     pub started_at_ms: i64,
@@ -151,8 +173,12 @@ pub struct PendingRoomSummary {
     pub session_token: String,
     pub host_device_id: String,
     pub host_name: String,
+    pub host_account_id: Option<String>,
+    pub host_username: Option<String>,
     pub client_device_id: String,
     pub client_name: String,
+    pub client_account_id: Option<String>,
+    pub client_username: Option<String>,
     pub created_at_ms: i64,
     pub age_secs: u64,
     pub relay_notified: bool,
@@ -169,6 +195,8 @@ pub struct ServerEndpointsInfo {
     pub max_relay_sessions: usize,
     pub relay_max_mbps_per_session: u32,
     pub access_key_enabled: bool,
+    pub require_account_auth: bool,
+    pub accounts_initialized: bool,
     pub admin_auth_enabled: bool,
     pub tls_enabled: bool,
     pub tls_cert_fingerprint: String,
@@ -183,8 +211,10 @@ pub struct NatBreakdown {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AdminOverviewPayload {
+    pub viewer_role: AccountRole,
     pub stats: MetricsSnapshot,
     pub server: ServerEndpointsInfo,
+    pub accounts_summary: Option<AccountsSummary>,
     pub nat_breakdown: NatBreakdown,
     pub history: Vec<TimeSeriesPoint>,
     pub peers: Vec<PeerSummary>,
@@ -198,6 +228,7 @@ pub struct AdminOverviewPayload {
 pub struct AppState {
     pub config: ServerConfig,
     pub runtime: RwLock<RuntimeConfig>,
+    pub accounts: AccountStore,
     pub started_at: Instant,
     pub next_conn_id: AtomicU64,
     pub next_event_id: AtomicU64,
@@ -220,13 +251,25 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(config: ServerConfig) -> Arc<Self> {
+    pub fn new(config: ServerConfig) -> Result<Arc<Self>> {
+        let accounts_path = if config.accounts_file.trim().is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(config.accounts_file.trim()))
+        };
+        let accounts = AccountStore::load_or_init(
+            accounts_path,
+            &config.admin_username,
+            &config.admin_password,
+        )?;
+
         let signal_port = config.signal_port as u64;
         let relay_port = config.relay_port as u64;
         let stun_p = config.stun_primary_port as u64;
         let stun_s = config.stun_secondary_port as u64;
         let runtime = RuntimeConfig {
             access_key: config.access_key.clone(),
+            require_account_auth: config.require_account_auth,
             max_relay_sessions: config.max_relay_sessions,
             relay_idle_timeout_secs: config.relay_idle_timeout_secs,
             relay_max_mbps_per_session: config.relay_max_mbps_per_session,
@@ -236,6 +279,7 @@ impl AppState {
         let state = Arc::new(Self {
             config,
             runtime: RwLock::new(runtime),
+            accounts,
             started_at: Instant::now(),
             next_conn_id: AtomicU64::new(1),
             next_event_id: AtomicU64::new(1),
@@ -257,7 +301,7 @@ impl AppState {
             current_bps: AtomicU64::new(0),
         });
         state.push_event("info", "config", "Nyan-Desk-Service 后台引擎已启动");
-        state
+        Ok(state)
     }
 
     pub fn runtime_config(&self) -> RuntimeConfig {
@@ -303,12 +347,16 @@ impl AppState {
     }
 
     pub fn kick_peer(&self, device_id: &str) -> bool {
+        self.kick_peer_with_actor(device_id, "管理员")
+    }
+
+    pub fn kick_peer_with_actor(&self, device_id: &str, actor: &str) -> bool {
         if let Some((_, rec)) = self.peers.remove(device_id) {
             let _ = rec.kick_tx.send(true);
             self.push_event(
                 "warn",
                 "security",
-                format!("管理员强制踢出在线设备 {} ({})", device_id, rec.host_name),
+                format!("{}强制踢出在线设备 {} ({})", actor, device_id, rec.host_name),
             );
             true
         } else {
@@ -316,14 +364,88 @@ impl AppState {
         }
     }
 
+    pub fn kick_account_sessions(&self, account_id: &str, reason: &str) -> usize {
+        let peer_ids: Vec<String> = self
+            .peers
+            .iter()
+            .filter(|e| e.value().owner_account_id.as_deref() == Some(account_id))
+            .map(|e| e.key().clone())
+            .collect();
+        let mut kicked = 0usize;
+        for id in peer_ids {
+            if let Some((_, rec)) = self.peers.remove(&id) {
+                let _ = rec.kick_tx.send(true);
+                kicked += 1;
+            }
+        }
+        let relay_tokens: Vec<String> = self
+            .active_relays
+            .iter()
+            .filter(|e| {
+                e.value().host_account_id.as_deref() == Some(account_id)
+                    || e.value().client_account_id.as_deref() == Some(account_id)
+            })
+            .map(|e| e.key().clone())
+            .collect();
+        for tok in relay_tokens {
+            if let Some(entry) = self.active_relays.get(&tok) {
+                let _ = entry.kill_tx.send(true);
+            }
+        }
+        if kicked > 0 {
+            self.push_event(
+                "warn",
+                "account",
+                format!("已因「{}」强制下线 {} 台关联客户端设备", reason, kicked),
+            );
+        }
+        kicked
+    }
+
+    pub fn kick_anonymous_peers(&self) -> usize {
+        let peer_ids: Vec<String> = self
+            .peers
+            .iter()
+            .filter(|e| e.value().owner_account_id.is_none())
+            .map(|e| e.key().clone())
+            .collect();
+        let mut kicked = 0usize;
+        for id in peer_ids {
+            if let Some((_, rec)) = self.peers.remove(&id) {
+                let _ = rec.kick_tx.send(true);
+                kicked += 1;
+            }
+        }
+        if kicked > 0 {
+            self.push_event(
+                "warn",
+                "account",
+                format!("已开启强制账号登录策略，自动下线 {} 台未登录匿名设备", kicked),
+            );
+        }
+        kicked
+    }
+
+    pub fn count_online_devices_for_account(&self, account_id: &str) -> usize {
+        self.peers
+            .iter()
+            .filter(|e| e.value().owner_account_id.as_deref() == Some(account_id))
+            .count()
+    }
+
     pub fn kick_relay(&self, session_token: &str) -> bool {
+        self.kick_relay_with_actor(session_token, "管理员")
+    }
+
+    pub fn kick_relay_with_actor(&self, session_token: &str, actor: &str) -> bool {
         if let Some(entry) = self.active_relays.get(session_token) {
             let _ = entry.kill_tx.send(true);
             self.push_event(
                 "warn",
                 "relay",
                 format!(
-                    "管理员断开活跃中继会话 {} ({} ↔ {})",
+                    "{}断开活跃中继会话 {} ({} ↔ {})",
+                    actor,
                     &session_token[..session_token.len().min(8)],
                     entry.client_name,
                     entry.host_name
@@ -395,10 +517,19 @@ impl AppState {
     }
 
     pub fn list_peers(&self) -> Vec<PeerSummary> {
+        self.list_peers_for_account(None)
+    }
+
+    pub fn list_peers_for_account(&self, account_id: Option<&str>) -> Vec<PeerSummary> {
         let now = Instant::now();
         let mut out: Vec<PeerSummary> = self
             .peers
             .iter()
+            .filter(|e| {
+                account_id
+                    .map(|aid| e.value().owner_account_id.as_deref() == Some(aid))
+                    .unwrap_or(true)
+            })
             .map(|e| {
                 let p = e.value();
                 PeerSummary {
@@ -411,6 +542,9 @@ impl AppState {
                     udp_local_port: p.udp_local_port,
                     public_udp_addr: p.public_udp_addr.clone(),
                     nat_type: p.nat_type,
+                    owner_account_id: p.owner_account_id.clone(),
+                    owner_username: p.owner_username.clone(),
+                    owner_display_name: p.owner_display_name.clone(),
                     connected_at_ms: p.connected_at_ms,
                     last_seen_ago_secs: now.duration_since(p.last_seen).as_secs(),
                 }
@@ -421,18 +555,37 @@ impl AppState {
     }
 
     pub fn list_active_relays(&self) -> Vec<ActiveRelaySummary> {
+        self.list_active_relays_for_account(None)
+    }
+
+    pub fn list_active_relays_for_account(
+        &self,
+        account_id: Option<&str>,
+    ) -> Vec<ActiveRelaySummary> {
         let now = Instant::now();
         let mut out: Vec<ActiveRelaySummary> = self
             .active_relays
             .iter()
+            .filter(|e| {
+                account_id
+                    .map(|aid| {
+                        e.value().host_account_id.as_deref() == Some(aid)
+                            || e.value().client_account_id.as_deref() == Some(aid)
+                    })
+                    .unwrap_or(true)
+            })
             .map(|e| {
                 let r = e.value();
                 ActiveRelaySummary {
                     session_token: r.session_token.clone(),
                     host_device_id: r.host_device_id.clone(),
                     host_name: r.host_name.clone(),
+                    host_account_id: r.host_account_id.clone(),
+                    host_username: r.host_username.clone(),
                     client_device_id: r.client_device_id.clone(),
                     client_name: r.client_name.clone(),
+                    client_account_id: r.client_account_id.clone(),
+                    client_username: r.client_username.clone(),
                     host_addr: r.host_addr.clone(),
                     client_addr: r.client_addr.clone(),
                     started_at_ms: r.started_at_ms,
@@ -447,17 +600,36 @@ impl AppState {
     }
 
     pub fn list_pending_rooms(&self) -> Vec<PendingRoomSummary> {
+        self.list_pending_rooms_for_account(None)
+    }
+
+    pub fn list_pending_rooms_for_account(
+        &self,
+        account_id: Option<&str>,
+    ) -> Vec<PendingRoomSummary> {
         let now = Instant::now();
         self.relay_rooms
             .iter()
+            .filter(|e| {
+                account_id
+                    .map(|aid| {
+                        e.value().host_account_id.as_deref() == Some(aid)
+                            || e.value().client_account_id.as_deref() == Some(aid)
+                    })
+                    .unwrap_or(true)
+            })
             .map(|e| {
                 let r = e.value();
                 PendingRoomSummary {
                     session_token: r.session_token.clone(),
                     host_device_id: r.host_device_id.clone(),
                     host_name: r.host_name.clone(),
+                    host_account_id: r.host_account_id.clone(),
+                    host_username: r.host_username.clone(),
                     client_device_id: r.client_device_id.clone(),
                     client_name: r.client_name.clone(),
+                    client_account_id: r.client_account_id.clone(),
+                    client_username: r.client_username.clone(),
                     created_at_ms: r.created_at_ms,
                     age_secs: now.duration_since(r.created_at).as_secs(),
                     relay_notified: r.relay_notified,
@@ -480,21 +652,45 @@ impl AppState {
             .unwrap_or_default()
     }
 
-    pub fn admin_overview(&self) -> AdminOverviewPayload {
-        let peers = self.list_peers();
+    fn server_endpoints_info(&self) -> ServerEndpointsInfo {
+        let rt = self.runtime_config();
+        ServerEndpointsInfo {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            bind_addr: self.config.bind_addr.to_string(),
+            signal_port: self.signal_port(),
+            stun_primary_port: self.stun_primary_port(),
+            stun_secondary_port: self.stun_secondary_port(),
+            relay_port: self.relay_port(),
+            max_relay_sessions: rt.max_relay_sessions,
+            relay_max_mbps_per_session: rt.relay_max_mbps_per_session,
+            access_key_enabled: !rt.access_key.is_empty(),
+            require_account_auth: rt.require_account_auth,
+            accounts_initialized: self.accounts.has_admin(),
+            admin_auth_enabled: !self.config.admin_token.is_empty() || self.accounts.has_admin(),
+            tls_enabled: !self.tls_fingerprint.read().unwrap().is_empty(),
+            tls_cert_fingerprint: self.tls_fingerprint.read().unwrap().clone(),
+        }
+    }
+
+    fn compute_nat_breakdown(peers: &[PeerSummary]) -> NatBreakdown {
         let mut nat = NatBreakdown {
             open_or_cone: 0,
             symmetric: 0,
             unknown: 0,
         };
-        for p in &peers {
+        for p in peers {
             match p.nat_type {
                 NatType::OpenOrCone => nat.open_or_cone += 1,
                 NatType::Symmetric => nat.symmetric += 1,
                 NatType::Unknown => nat.unknown += 1,
             }
         }
-        let rt = self.runtime_config();
+        nat
+    }
+
+    pub fn admin_overview(&self) -> AdminOverviewPayload {
+        let peers = self.list_peers();
+        let nat = Self::compute_nat_breakdown(&peers);
         let mut blocked_devices: Vec<String> =
             self.blocked_devices.iter().map(|s| s.clone()).collect();
         blocked_devices.sort();
@@ -502,21 +698,10 @@ impl AppState {
         blocked_ips.sort();
 
         AdminOverviewPayload {
+            viewer_role: AccountRole::Admin,
             stats: self.snapshot(),
-            server: ServerEndpointsInfo {
-                version: env!("CARGO_PKG_VERSION").to_string(),
-                bind_addr: self.config.bind_addr.to_string(),
-                signal_port: self.signal_port(),
-                stun_primary_port: self.stun_primary_port(),
-                stun_secondary_port: self.stun_secondary_port(),
-                relay_port: self.relay_port(),
-                max_relay_sessions: rt.max_relay_sessions,
-                relay_max_mbps_per_session: rt.relay_max_mbps_per_session,
-                access_key_enabled: !rt.access_key.is_empty(),
-                admin_auth_enabled: !self.config.admin_token.is_empty(),
-                tls_enabled: !self.tls_fingerprint.read().unwrap().is_empty(),
-                tls_cert_fingerprint: self.tls_fingerprint.read().unwrap().clone(),
-            },
+            server: self.server_endpoints_info(),
+            accounts_summary: Some(self.accounts.summary()),
             nat_breakdown: nat,
             history: self.history_points(),
             peers,
@@ -525,6 +710,45 @@ impl AppState {
             recent_events: self.recent_events(),
             blocked_devices,
             blocked_ips,
+        }
+    }
+
+    pub fn member_overview(&self, account_id: &str) -> AdminOverviewPayload {
+        let peers = self.list_peers_for_account(Some(account_id));
+        let active_relays = self.list_active_relays_for_account(Some(account_id));
+        let pending_rooms = self.list_pending_rooms_for_account(Some(account_id));
+        let nat = Self::compute_nat_breakdown(&peers);
+        let member_relayed_bytes: u64 = active_relays
+            .iter()
+            .map(|r| r.bytes_h2c.saturating_add(r.bytes_c2h))
+            .sum();
+
+        AdminOverviewPayload {
+            viewer_role: AccountRole::Member,
+            stats: MetricsSnapshot {
+                uptime_secs: self.started_at.elapsed().as_secs(),
+                online_peers: peers.len(),
+                pending_rooms: pending_rooms.len(),
+                active_relay_sessions: active_relays.len(),
+                total_relay_sessions: active_relays.len() as u64,
+                total_punch_attempts: 0,
+                total_punch_successes: 0,
+                total_relay_fallbacks: 0,
+                total_relayed_bytes: member_relayed_bytes,
+                total_stun_probes: 0,
+                total_rejected_auths: 0,
+                current_bps: 0,
+            },
+            server: self.server_endpoints_info(),
+            accounts_summary: None,
+            nat_breakdown: nat,
+            history: Vec::new(),
+            peers,
+            active_relays,
+            pending_rooms,
+            recent_events: Vec::new(),
+            blocked_devices: Vec::new(),
+            blocked_ips: Vec::new(),
         }
     }
 
@@ -558,5 +782,7 @@ impl AppState {
             debug!(session_token = %token, "Removing expired unused relay room");
             self.relay_rooms.remove(&token);
         }
+
+        self.accounts.cleanup_expired_sessions();
     }
 }

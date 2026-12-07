@@ -104,7 +104,22 @@ export function RelaysPage({
                       <div style={{ fontSize: 11.5, color: 'var(--md-sys-color-on-surface-variant)' }}>
                         控制端 Client
                       </div>
-                      <div style={{ fontWeight: 700, fontSize: 14.5 }}>{r.client_name}</div>
+                      <div style={{ fontWeight: 700, fontSize: 14.5 }}>
+                        {r.client_name}
+                        {r.client_username && (
+                          <span
+                            className="mono"
+                            style={{
+                              fontSize: 11.5,
+                              fontWeight: 500,
+                              marginLeft: 6,
+                              color: 'var(--md-sys-color-primary)',
+                            }}
+                          >
+                            @{r.client_username}
+                          </span>
+                        )}
+                      </div>
                       <div className="mono" style={{ fontSize: 12, color: 'var(--md-sys-color-on-surface-variant)' }}>
                         {formatDeviceId(r.client_device_id)} · {r.client_addr}
                       </div>
@@ -128,7 +143,22 @@ export function RelaysPage({
                       <div style={{ fontSize: 11.5, color: 'var(--md-sys-color-on-surface-variant)' }}>
                         被控端 Host
                       </div>
-                      <div style={{ fontWeight: 700, fontSize: 14.5 }}>{r.host_name}</div>
+                      <div style={{ fontWeight: 700, fontSize: 14.5 }}>
+                        {r.host_name}
+                        {r.host_username && (
+                          <span
+                            className="mono"
+                            style={{
+                              fontSize: 11.5,
+                              fontWeight: 500,
+                              marginLeft: 6,
+                              color: 'var(--md-sys-color-primary)',
+                            }}
+                          >
+                            @{r.host_username}
+                          </span>
+                        )}
+                      </div>
                       <div className="mono" style={{ fontSize: 12, color: 'var(--md-sys-color-on-surface-variant)' }}>
                         {formatDeviceId(r.host_device_id)} · {r.host_addr}
                       </div>

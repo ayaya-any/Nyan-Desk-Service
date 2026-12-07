@@ -1,16 +1,24 @@
 import type {
+  AccountInfo,
+  AccountsListResponse,
   ActionResponse,
   AdminOverviewPayload,
+  AuthLoginResponse,
   AuthStatusResponse,
+  AuthUser,
   ConfigResponse,
+  CreateAccountRequest,
+  UpdateAccountRequest,
   UpdateConfigRequest,
+  UpdateProfileRequest,
+  UpdateProfileResponse,
 } from './types';
 
 const TOKEN_STORAGE_KEY = 'nyan_desk_admin_token';
 
 export class UnauthorizedError extends Error {
   constructor() {
-    super('管理员认证已失效，请重新登录');
+    super('身份认证已失效，请重新登录');
     this.name = 'UnauthorizedError';
   }
 }
@@ -35,6 +43,17 @@ export function setStoredToken(token: string): void {
   }
 }
 
+async function parseErrorMessage(res: Response, fallback: string): Promise<string> {
+  try {
+    const data = (await res.json()) as { message?: string; error?: string };
+    if (data.message) return data.message;
+    if (data.error) return data.error;
+  } catch {
+    // ignore
+  }
+  return fallback;
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const token = getStoredToken();
   const headers = new Headers(init?.headers ?? {});
@@ -54,15 +73,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     throw new UnauthorizedError();
   }
   if (!res.ok) {
-    let msg = `请求失败 (${res.status})`;
-    try {
-      const data = (await res.json()) as { message?: string; error?: string };
-      if (data.message) msg = data.message;
-      else if (data.error) msg = data.error;
-    } catch {
-      // ignore
-    }
-    throw new Error(msg);
+    throw new Error(await parseErrorMessage(res, `请求失败 (${res.status})`));
   }
   return (await res.json()) as T;
 }
@@ -70,21 +81,73 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 export const api = {
   getAuthStatus: () => request<AuthStatusResponse>('/api/admin/auth/status'),
 
-  login: async (token: string): Promise<ActionResponse> => {
+  setupAdmin: async (
+    username: string,
+    displayName: string,
+    password: string,
+  ): Promise<AuthLoginResponse> => {
+    const res = await fetch('/api/admin/auth/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: username.trim(),
+        display_name: displayName.trim(),
+        password,
+      }),
+    });
+    if (!res.ok) {
+      throw new Error(await parseErrorMessage(res, `初始化失败 (${res.status})`));
+    }
+    const data = (await res.json()) as AuthLoginResponse;
+    setStoredToken(data.token);
+    return data;
+  },
+
+  loginWithPassword: async (username: string, password: string): Promise<AuthLoginResponse> => {
     const res = await fetch('/api/admin/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token }),
+      body: JSON.stringify({ username: username.trim(), password }),
     });
-    if (res.status === 401) {
-      throw new Error('管理令牌不正确，请重试');
-    }
     if (!res.ok) {
-      throw new Error(`登录失败 (${res.status})`);
+      throw new Error(await parseErrorMessage(res, '用户名或密码不正确，请重试'));
     }
-    setStoredToken(token);
-    return (await res.json()) as ActionResponse;
+    const data = (await res.json()) as AuthLoginResponse;
+    setStoredToken(data.token);
+    return data;
   },
+
+  loginWithToken: async (token: string): Promise<AuthLoginResponse> => {
+    const res = await fetch('/api/admin/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: token.trim() }),
+    });
+    if (!res.ok) {
+      throw new Error(await parseErrorMessage(res, '管理令牌不正确，请重试'));
+    }
+    const data = (await res.json()) as AuthLoginResponse;
+    setStoredToken(data.token || token.trim());
+    return data;
+  },
+
+  logout: async (): Promise<void> => {
+    try {
+      await request<ActionResponse>('/api/admin/auth/logout', { method: 'POST' });
+    } catch {
+      // ignore logout transport error
+    } finally {
+      setStoredToken('');
+    }
+  },
+
+  getMe: () => request<AuthUser>('/api/admin/auth/me'),
+
+  updateMe: (payload: UpdateProfileRequest) =>
+    request<UpdateProfileResponse>('/api/admin/auth/me', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
 
   getOverview: () => request<AdminOverviewPayload>('/api/admin/overview'),
 
@@ -116,6 +179,28 @@ export const api = {
     request<ConfigResponse>('/api/admin/config', {
       method: 'PUT',
       body: JSON.stringify(payload),
+    }),
+
+  listAccounts: () => request<AccountsListResponse>('/api/admin/accounts'),
+
+  createAccount: (payload: CreateAccountRequest) =>
+    request<{ ok: boolean; message: string; account: AccountInfo }>('/api/admin/accounts', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateAccount: (id: string, payload: UpdateAccountRequest) =>
+    request<{ ok: boolean; message: string; account: AccountInfo }>(
+      `/api/admin/accounts/${encodeURIComponent(id)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  deleteAccount: (id: string) =>
+    request<ActionResponse>(`/api/admin/accounts/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
     }),
 
   createEventSource: (): EventSource => {

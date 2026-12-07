@@ -1,3 +1,4 @@
+use crate::accounts::SessionScope;
 use crate::protocol::{
     verify_access_key, ClientSignal, NatType, ServerSignal, MAX_SIGNAL_FRAME_LEN,
 };
@@ -181,6 +182,7 @@ where
     });
 
     let mut registered_device_id: Option<String> = None;
+    let mut registered_account: Option<(String, String, String)> = None; // (id, username, display_name)
 
     loop {
         let next_msg = tokio::select! {
@@ -198,6 +200,140 @@ where
         };
 
         match msg {
+            ClientSignal::AccountLogin {
+                username,
+                password,
+                access_key_hash,
+            } => {
+                let rt = state.runtime_config();
+                if state.blocked_ips.contains(&observed_ip) {
+                    state
+                        .metrics
+                        .total_rejected_auths
+                        .fetch_add(1, Ordering::Relaxed);
+                    let _ = tx.send(ServerSignal::AccountLoginAck {
+                        ok: false,
+                        error: Some("当前来源 IP 已被管理员封禁".to_string()),
+                        session_token: None,
+                        account_id: None,
+                        username: None,
+                        display_name: None,
+                        role: None,
+                    });
+                    continue;
+                }
+
+                if !verify_access_key(&rt.access_key, access_key_hash.as_deref()) {
+                    state
+                        .metrics
+                        .total_rejected_auths
+                        .fetch_add(1, Ordering::Relaxed);
+                    state.push_event(
+                        "warn",
+                        "security",
+                        format!("拒绝错误 Access Key 客户端登录尝试: {} ({})", username.trim(), observed_ip),
+                    );
+                    let _ = tx.send(ServerSignal::AccountLoginAck {
+                        ok: false,
+                        error: Some("服务访问密钥 (Access Key) 校验失败".to_string()),
+                        session_token: None,
+                        account_id: None,
+                        username: None,
+                        display_name: None,
+                        role: None,
+                    });
+                    continue;
+                }
+
+                match state.accounts.authenticate_client(&username, &password) {
+                    Ok((acc, token)) => {
+                        state.push_event(
+                            "success",
+                            "account",
+                            format!(
+                                "普通成员 {} ({}) 已登录客户端 · {}",
+                                acc.display_name, acc.username, observed_ip
+                            ),
+                        );
+                        registered_account = Some((
+                            acc.id.clone(),
+                            acc.username.clone(),
+                            acc.display_name.clone(),
+                        ));
+                        if let Some(ref dev_id) = registered_device_id {
+                            if let Some(mut peer) = state.peers.get_mut(dev_id) {
+                                if peer.conn_id == conn_id {
+                                    peer.owner_account_id = Some(acc.id.clone());
+                                    peer.owner_username = Some(acc.username.clone());
+                                    peer.owner_display_name = Some(acc.display_name.clone());
+                                }
+                            }
+                        }
+                        let _ = tx.send(ServerSignal::AccountLoginAck {
+                            ok: true,
+                            error: None,
+                            session_token: Some(token),
+                            account_id: Some(acc.id),
+                            username: Some(acc.username),
+                            display_name: Some(acc.display_name),
+                            role: Some(acc.role),
+                        });
+                    }
+                    Err(err) => {
+                        state
+                            .metrics
+                            .total_rejected_auths
+                            .fetch_add(1, Ordering::Relaxed);
+                        state.push_event(
+                            "warn",
+                            "account",
+                            format!(
+                                "客户端登录被拒绝 ({}): {} · {}",
+                                username.trim(),
+                                err,
+                                observed_ip
+                            ),
+                        );
+                        let _ = tx.send(ServerSignal::AccountLoginAck {
+                            ok: false,
+                            error: Some(err.to_string()),
+                            session_token: None,
+                            account_id: None,
+                            username: None,
+                            display_name: None,
+                            role: None,
+                        });
+                    }
+                }
+            }
+
+            ClientSignal::AccountLogout { account_token } => {
+                if let Some(tok) = account_token {
+                    state.accounts.revoke_session(&tok);
+                }
+                if let Some((_, uname, _)) = registered_account.take() {
+                    state.push_event(
+                        "info",
+                        "account",
+                        format!("普通成员 {} 已退出客户端登录 · {}", uname, observed_ip),
+                    );
+                }
+                let rt = state.runtime_config();
+                if let Some(ref dev_id) = registered_device_id.clone() {
+                    if rt.require_account_auth {
+                        state.peers.remove_if(dev_id, |_, p| p.conn_id == conn_id);
+                        registered_device_id = None;
+                    } else if let Some(mut peer) = state.peers.get_mut(dev_id) {
+                        if peer.conn_id == conn_id {
+                            peer.owner_account_id = None;
+                            peer.owner_username = None;
+                            peer.owner_display_name = None;
+                        }
+                    }
+                }
+                let _ = tx.send(ServerSignal::AccountLogoutAck { ok: true });
+            }
+
             ClientSignal::Register {
                 device_id,
                 host_name,
@@ -208,6 +344,7 @@ where
                 public_udp_addr,
                 nat_type,
                 access_key_hash,
+                account_token,
             } => {
                 let rt = state.runtime_config();
                 let norm_id = normalize_device_id(&device_id);
@@ -229,6 +366,10 @@ where
                         relay_port: state.relay_port(),
                         stun_primary_port: state.stun_primary_port(),
                         stun_secondary_port: state.stun_secondary_port(),
+                        account_auth_required: rt.require_account_auth,
+                        account_invalid: false,
+                        account_username: None,
+                        account_display_name: None,
                     });
                     continue;
                 }
@@ -250,9 +391,70 @@ where
                         relay_port: state.relay_port(),
                         stun_primary_port: state.stun_primary_port(),
                         stun_secondary_port: state.stun_secondary_port(),
+                        account_auth_required: rt.require_account_auth,
+                        account_invalid: false,
+                        account_username: None,
+                        account_display_name: None,
                     });
                     continue;
                 }
+
+                let resolved_account = if let Some(tok) =
+                    account_token.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    match state.accounts.verify_session(tok, SessionScope::Client) {
+                        Some(acc) => Some((acc.id, acc.username, acc.display_name)),
+                        None => {
+                            state
+                                .metrics
+                                .total_rejected_auths
+                                .fetch_add(1, Ordering::Relaxed);
+                            state.push_event(
+                                "warn",
+                                "account",
+                                format!("拒绝失效或无权限成员令牌注册: {} ({})", norm_id, observed_ip),
+                            );
+                            let _ = tx.send(ServerSignal::RegisterAck {
+                                ok: false,
+                                error: Some("账号登录状态已失效，请重新登录普通成员账号".to_string()),
+                                observed_ip: observed_ip.clone(),
+                                relay_port: state.relay_port(),
+                                stun_primary_port: state.stun_primary_port(),
+                                stun_secondary_port: state.stun_secondary_port(),
+                                account_auth_required: rt.require_account_auth,
+                                account_invalid: true,
+                                account_username: None,
+                                account_display_name: None,
+                            });
+                            continue;
+                        }
+                    }
+                } else if rt.require_account_auth {
+                    state
+                        .metrics
+                        .total_rejected_auths
+                        .fetch_add(1, Ordering::Relaxed);
+                    state.push_event(
+                        "warn",
+                        "account",
+                        format!("拒绝未登录账号的设备注册: {} ({})", norm_id, observed_ip),
+                    );
+                    let _ = tx.send(ServerSignal::RegisterAck {
+                        ok: false,
+                        error: Some("服务端已开启强制账号验证，请先登录普通成员账号".to_string()),
+                        observed_ip: observed_ip.clone(),
+                        relay_port: state.relay_port(),
+                        stun_primary_port: state.stun_primary_port(),
+                        stun_secondary_port: state.stun_secondary_port(),
+                        account_auth_required: true,
+                        account_invalid: false,
+                        account_username: None,
+                        account_display_name: None,
+                    });
+                    continue;
+                } else {
+                    None
+                };
 
                 if norm_id.len() < 6 {
                     let _ = tx.send(ServerSignal::RegisterAck {
@@ -262,6 +464,10 @@ where
                         relay_port: state.relay_port(),
                         stun_primary_port: state.stun_primary_port(),
                         stun_secondary_port: state.stun_secondary_port(),
+                        account_auth_required: rt.require_account_auth,
+                        account_invalid: false,
+                        account_username: None,
+                        account_display_name: None,
                     });
                     continue;
                 }
@@ -278,6 +484,17 @@ where
                     host_name
                 };
 
+                let (owner_account_id, owner_username, owner_display_name) = match resolved_account {
+                    Some((id, uname, dname)) => {
+                        registered_account = Some((id.clone(), uname.clone(), dname.clone()));
+                        (Some(id), Some(uname), Some(dname))
+                    }
+                    None => {
+                        registered_account = None;
+                        (None, None, None)
+                    }
+                };
+
                 let rec = PeerRecord {
                     conn_id,
                     device_id: norm_id.clone(),
@@ -289,6 +506,9 @@ where
                     udp_local_port,
                     public_udp_addr,
                     nat_type,
+                    owner_account_id,
+                    owner_username: owner_username.clone(),
+                    owner_display_name: owner_display_name.clone(),
                     connected_at_ms: Utc::now().timestamp_millis(),
                     last_seen: Instant::now(),
                     signal_tx: tx.clone(),
@@ -300,12 +520,20 @@ where
                     %peer_addr,
                     host_enabled,
                     ?nat_type,
+                    owner = ?owner_username,
                     "Peer registered"
                 );
+                let owner_tag = owner_username
+                    .as_deref()
+                    .map(|u| format!(" [成员 @{u}]"))
+                    .unwrap_or_default();
                 state.push_event(
                     "info",
                     "peer",
-                    format!("设备 {} ({}) 已上线 · {}", norm_id, display_name, observed_ip),
+                    format!(
+                        "设备 {} ({}){} 已上线 · {}",
+                        norm_id, display_name, owner_tag, observed_ip
+                    ),
                 );
                 state.peers.insert(norm_id.clone(), rec);
                 registered_device_id = Some(norm_id);
@@ -317,6 +545,10 @@ where
                     relay_port: state.relay_port(),
                     stun_primary_port: state.stun_primary_port(),
                     stun_secondary_port: state.stun_secondary_port(),
+                    account_auth_required: rt.require_account_auth,
+                    account_invalid: false,
+                    account_username: owner_username,
+                    account_display_name: owner_display_name,
                 });
             }
 
@@ -389,6 +621,8 @@ where
                     (
                         p.device_id.clone(),
                         p.host_name.clone(),
+                        p.owner_account_id.clone(),
+                        p.owner_username.clone(),
                         p.host_enabled,
                         p.tcp_listen_port,
                         p.local_ips.clone(),
@@ -402,6 +636,8 @@ where
                 let Some((
                     host_id,
                     host_name,
+                    host_account_id,
+                    host_username,
                     host_enabled,
                     host_tcp_port,
                     host_local_ips,
@@ -457,14 +693,23 @@ where
                     && has_udp_candidates
                     && client_has_udp;
 
+                let (client_account_id, client_username) = match &registered_account {
+                    Some((aid, uname, _)) => (Some(aid.clone()), Some(uname.clone())),
+                    None => (None, None),
+                };
+
                 state.relay_rooms.insert(
                     session_token.clone(),
                     RelayRoom {
                         session_token: session_token.clone(),
                         host_device_id: host_id.clone(),
                         host_name: host_name.clone(),
+                        host_account_id,
+                        host_username,
                         client_device_id: my_id.clone(),
                         client_name: client_display.clone(),
+                        client_account_id,
+                        client_username,
                         created_at: Instant::now(),
                         created_at_ms: Utc::now().timestamp_millis(),
                         relay_notified: !try_p2p,

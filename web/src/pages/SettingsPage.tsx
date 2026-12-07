@@ -6,6 +6,7 @@ import {
   Save,
   Sliders,
   Trash2,
+  UserCheck,
 } from 'lucide-react';
 import { api } from '../api';
 import type { ConfigResponse, UpdateConfigRequest } from '../types';
@@ -24,6 +25,7 @@ export function SettingsPage({ onSaved, onNotify }: SettingsPageProps) {
   const [punchMs, setPunchMs] = useState(3500);
   const [newAccessKey, setNewAccessKey] = useState('');
   const [clearAccessKey, setClearAccessKey] = useState(false);
+  const [requireAccountAuth, setRequireAccountAuth] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
 
@@ -39,6 +41,7 @@ export function SettingsPage({ onSaved, onNotify }: SettingsPageProps) {
       setPunchMs(cfg.punch_timeout_ms);
       setNewAccessKey('');
       setClearAccessKey(false);
+      setRequireAccountAuth(cfg.require_account_auth);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '加载配置失败');
     } finally {
@@ -58,6 +61,7 @@ export function SettingsPage({ onSaved, onNotify }: SettingsPageProps) {
       idleSecs !== serverCfg.relay_idle_timeout_secs ||
       peerTtl !== serverCfg.peer_ttl_secs ||
       punchMs !== serverCfg.punch_timeout_ms ||
+      requireAccountAuth !== serverCfg.require_account_auth ||
       newAccessKey.trim().length > 0 ||
       clearAccessKey);
 
@@ -79,6 +83,7 @@ export function SettingsPage({ onSaved, onNotify }: SettingsPageProps) {
         relay_idle_timeout_secs: Number(idleSecs) || 120,
         peer_ttl_secs: Number(peerTtl) || 65,
         punch_timeout_ms: Number(punchMs) || 3500,
+        require_account_auth: requireAccountAuth,
       };
       if (clearAccessKey) {
         payload.access_key = '';
@@ -92,6 +97,7 @@ export function SettingsPage({ onSaved, onNotify }: SettingsPageProps) {
       setIdleSecs(updated.relay_idle_timeout_secs);
       setPeerTtl(updated.peer_ttl_secs);
       setPunchMs(updated.punch_timeout_ms);
+      setRequireAccountAuth(updated.require_account_auth);
       setNewAccessKey('');
       setClearAccessKey(false);
       onNotify('服务端运行参数已热更新并立即生效');
@@ -201,6 +207,50 @@ export function SettingsPage({ onSaved, onNotify }: SettingsPageProps) {
             </span>
           </div>
         </div>
+      </div>
+
+      {/* Client Account Authentication Policy Card */}
+      <div className="m3-card">
+        <div className="m3-card-header" style={{ marginBottom: 10 }}>
+          <div>
+            <h2 className="m3-card-title">
+              <UserCheck size={18} />
+              客户端普通成员账号认证策略
+            </h2>
+            <p className="m3-card-desc">
+              控制 Nyan-Desk Windows / Android 客户端接入中继服务时是否强制要求登录普通成员账号
+            </p>
+          </div>
+          <span className={`m3-pill ${requireAccountAuth ? 'success' : ''}`}>
+            {requireAccountAuth ? '已开启强制登录' : '可选登录（兼容匿名）'}
+          </span>
+        </div>
+
+        <label
+          className="m3-card-tonal"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 16,
+            padding: '14px 16px',
+            borderRadius: 16,
+            cursor: 'pointer',
+          }}
+        >
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            <strong style={{ fontSize: 14 }}>强制客户端登录普通成员账号后才能接入中继服务</strong>
+            <span style={{ fontSize: 12.5, color: 'var(--md-sys-color-on-surface-variant)' }}>
+              开启后，未登录成员账号的匿名客户端将被自动下线且无法注册；管理员账号仅限后台管理页面，始终禁止登录客户端。关闭时仍允许客户端主动登录成员账号以绑定设备归属。
+            </span>
+          </div>
+          <input
+            type="checkbox"
+            checked={requireAccountAuth}
+            onChange={(e) => setRequireAccountAuth(e.target.checked)}
+            style={{ width: 20, height: 20, accentColor: 'var(--md-sys-color-primary)', flexShrink: 0 }}
+          />
+        </label>
       </div>
 
       {/* Access Key Card */}

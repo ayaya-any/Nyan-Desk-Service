@@ -7,6 +7,7 @@ import {
   LogOut,
   Search,
   ShieldBan,
+  User,
   Wifi,
 } from 'lucide-react';
 import { api } from '../api';
@@ -16,6 +17,7 @@ import { formatDeviceId, formatDuration, natMeta } from '../utils/format';
 
 interface PeersPageProps {
   peers: PeerSummary[];
+  isAdmin: boolean;
   onRefresh: () => void;
   onNotify: (msg: string) => void;
 }
@@ -27,7 +29,7 @@ interface PendingAction {
   peer: PeerSummary;
 }
 
-export function PeersPage({ peers, onRefresh, onNotify }: PeersPageProps) {
+export function PeersPage({ peers, isAdmin, onRefresh, onNotify }: PeersPageProps) {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<PeerFilter>('all');
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -45,6 +47,8 @@ export function PeersPage({ peers, onRefresh, onNotify }: PeersPageProps) {
         p.device_id.toLowerCase().includes(q) ||
         p.host_name.toLowerCase().includes(q) ||
         p.observed_ip.toLowerCase().includes(q) ||
+        (p.owner_username ?? '').toLowerCase().includes(q) ||
+        (p.owner_display_name ?? '').toLowerCase().includes(q) ||
         (p.public_udp_addr ?? '').toLowerCase().includes(q) ||
         p.local_ips.some((ip) => ip.toLowerCase().includes(q))
       );
@@ -159,11 +163,17 @@ export function PeersPage({ peers, onRefresh, onNotify }: PeersPageProps) {
               <Laptop size={26} />
             </div>
             <div style={{ fontWeight: 600, fontSize: 15, color: 'var(--md-sys-color-on-surface)' }}>
-              {peers.length === 0 ? '当前没有在线注册设备' : '没有匹配筛选条件的设备'}
+              {peers.length === 0
+                ? isAdmin
+                  ? '当前没有在线注册设备'
+                  : '您名下暂无在线设备'
+                : '没有匹配筛选条件的设备'}
             </div>
             <div style={{ fontSize: 13 }}>
               {peers.length === 0
-                ? '当 Nyan-Desk 客户端连接到信令端口完成注册后，将自动实时出现在这里。'
+                ? isAdmin
+                  ? '当 Nyan-Desk 客户端连接到信令端口完成注册后，将自动实时出现在这里。'
+                  : '在 Nyan-Desk 客户端配置中继服务并使用您的普通成员账号登录后，设备将自动显示在此。'
                 : '请尝试清空关键词或切换 NAT 类型筛选。'}
             </div>
           </div>
@@ -173,6 +183,7 @@ export function PeersPage({ peers, onRefresh, onNotify }: PeersPageProps) {
               <thead>
                 <tr>
                   <th>设备码 & 主机名</th>
+                  {isAdmin && <th>所属成员</th>}
                   <th>模式</th>
                   <th>NAT 探测</th>
                   <th>公网观测 / UDP 反射</th>
@@ -215,6 +226,26 @@ export function PeersPage({ peers, onRefresh, onNotify }: PeersPageProps) {
                           </span>
                         </div>
                       </td>
+
+                      {isAdmin && (
+                        <td>
+                          {p.owner_username ? (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                              <span className="m3-pill success" style={{ width: 'fit-content', height: 24, fontSize: 11.5 }}>
+                                <User size={11} />
+                                {p.owner_display_name || p.owner_username}
+                              </span>
+                              <span className="mono" style={{ fontSize: 11.5, color: 'var(--md-sys-color-on-surface-variant)' }}>
+                                @{p.owner_username}
+                              </span>
+                            </div>
+                          ) : (
+                            <span style={{ fontSize: 12, color: 'var(--md-sys-color-on-surface-variant)' }}>
+                              未登录（匿名）
+                            </span>
+                          )}
+                        </td>
+                      )}
 
                       <td>
                         <span className={`m3-pill ${p.host_enabled ? 'primary' : ''}`}>
@@ -299,26 +330,30 @@ export function PeersPage({ peers, onRefresh, onNotify }: PeersPageProps) {
                             title="踢出在线连接"
                           >
                             <LogOut size={14} />
-                            踢出
+                            {isAdmin ? '踢出' : '下线'}
                           </button>
-                          <button
-                            type="button"
-                            className="m3-btn m3-btn-danger-tonal m3-btn-sm"
-                            onClick={() => setPending({ kind: 'block_device', peer: p })}
-                            title="封禁设备码"
-                          >
-                            <Ban size={14} />
-                            封设备
-                          </button>
-                          <button
-                            type="button"
-                            className="m3-icon-btn"
-                            style={{ width: 34, height: 34 }}
-                            onClick={() => setPending({ kind: 'block_ip', peer: p })}
-                            title={`封禁 IP ${p.observed_ip}`}
-                          >
-                            <ShieldBan size={15} />
-                          </button>
+                          {isAdmin && (
+                            <>
+                              <button
+                                type="button"
+                                className="m3-btn m3-btn-danger-tonal m3-btn-sm"
+                                onClick={() => setPending({ kind: 'block_device', peer: p })}
+                                title="封禁设备码"
+                              >
+                                <Ban size={14} />
+                                封设备
+                              </button>
+                              <button
+                                type="button"
+                                className="m3-icon-btn"
+                                style={{ width: 34, height: 34 }}
+                                onClick={() => setPending({ kind: 'block_ip', peer: p })}
+                                title={`封禁 IP ${p.observed_ip}`}
+                              >
+                                <ShieldBan size={15} />
+                              </button>
+                            </>
+                          )}
                         </div>
                       </td>
                     </tr>

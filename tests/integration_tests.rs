@@ -90,6 +90,7 @@ async fn test_access_key_and_peer_query() {
             public_udp_addr: None,
             nat_type: NatType::OpenOrCone,
             access_key_hash: Some(hash_access_key("wrong")),
+            account_token: None,
         },
     )
     .await;
@@ -111,6 +112,7 @@ async fn test_access_key_and_peer_query() {
             public_udp_addr: None,
             nat_type: NatType::OpenOrCone,
             access_key_hash: Some(hash_access_key("secret-nyan")),
+            account_token: None,
         },
     )
     .await;
@@ -171,6 +173,7 @@ async fn test_p2p_hole_punch_coordination_and_udp_exchange() {
             public_udp_addr: Some(format!("{}:{}", host_stun.public_ip, host_stun.public_port)),
             nat_type: NatType::OpenOrCone,
             access_key_hash: None,
+            account_token: None,
         },
     )
     .await;
@@ -194,6 +197,7 @@ async fn test_p2p_hole_punch_coordination_and_udp_exchange() {
             )),
             nat_type: NatType::OpenOrCone,
             access_key_hash: None,
+            account_token: None,
         },
     )
     .await;
@@ -300,6 +304,7 @@ async fn test_relay_fallback_full_duplex_and_metrics_http() {
             public_udp_addr: Some("127.0.0.1:40001".into()),
             nat_type: NatType::Symmetric,
             access_key_hash: None,
+            account_token: None,
         },
     )
     .await;
@@ -317,6 +322,7 @@ async fn test_relay_fallback_full_duplex_and_metrics_http() {
             public_udp_addr: Some("127.0.0.1:40002".into()),
             nat_type: NatType::Symmetric,
             access_key_hash: None,
+            account_token: None,
         },
     )
     .await;
@@ -565,6 +571,7 @@ async fn test_admin_peer_kick_and_acl_block_unblock() {
             public_udp_addr: Some("127.0.0.1:41234".into()),
             nat_type: NatType::OpenOrCone,
             access_key_hash: None,
+            account_token: None,
         },
     )
     .await;
@@ -620,6 +627,7 @@ async fn test_admin_peer_kick_and_acl_block_unblock() {
             public_udp_addr: None,
             nat_type: NatType::OpenOrCone,
             access_key_hash: None,
+            account_token: None,
         },
     )
     .await;
@@ -655,6 +663,7 @@ async fn test_admin_peer_kick_and_acl_block_unblock() {
             public_udp_addr: None,
             nat_type: NatType::OpenOrCone,
             access_key_hash: None,
+            account_token: None,
         },
     )
     .await;
@@ -718,6 +727,7 @@ async fn test_admin_live_relay_kick_and_runtime_config_hot_reload() {
             public_udp_addr: Some("127.0.0.1:43001".into()),
             nat_type: NatType::Symmetric,
             access_key_hash: None,
+            account_token: None,
         },
     )
     .await;
@@ -735,6 +745,7 @@ async fn test_admin_live_relay_kick_and_runtime_config_hot_reload() {
             public_udp_addr: Some("127.0.0.1:43002".into()),
             nat_type: NatType::Symmetric,
             access_key_hash: None,
+            account_token: None,
         },
     )
     .await;
@@ -837,6 +848,7 @@ async fn test_ipv6_global_p2p_priority_even_under_symmetric_nat() {
             public_udp_addr: Some("1.2.3.4:51001".into()),
             nat_type: NatType::Symmetric,
             access_key_hash: None,
+            account_token: None,
         },
     )
     .await;
@@ -854,6 +866,7 @@ async fn test_ipv6_global_p2p_priority_even_under_symmetric_nat() {
             public_udp_addr: Some("5.6.7.8:51002".into()),
             nat_type: NatType::Symmetric,
             access_key_hash: None,
+            account_token: None,
         },
     )
     .await;
@@ -935,6 +948,7 @@ async fn test_tls_self_signed_signaling_and_https_admin() {
         public_udp_addr: None,
         nat_type: NatType::Unknown,
         access_key_hash: None,
+        account_token: None,
     })
     .unwrap();
     tls_sig
@@ -966,4 +980,349 @@ async fn test_tls_self_signed_signaling_and_https_admin() {
     assert!(resp_str.contains("\"tls_enabled\":true"));
 
     svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_accounts_roles_client_login_and_rbac_isolation() {
+    let temp_file = std::env::temp_dir().join(format!(
+        "nyan_test_accounts_{}.json",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut cfg = test_config("");
+    cfg.accounts_file = temp_file.to_string_lossy().into_owned();
+    let svc = start_service(cfg.clone()).await.unwrap();
+    let addr = svc.metrics_addr.unwrap();
+
+    // 1. Before setup: setup_required = true
+    let (st, _, body) = http_request(addr, "GET", "/api/admin/auth/status", None, None).await;
+    assert!(st.contains("200 OK"));
+    let status_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(status_json["setup_required"], true);
+
+    // 2. Setup initial admin account
+    let (st_setup, _, body_setup) = http_request(
+        addr,
+        "POST",
+        "/api/admin/auth/setup",
+        None,
+        Some(r#"{"username":"rootadmin","display_name":"主管理员","password":"AdminPass123"}"#),
+    )
+    .await;
+    assert!(st_setup.contains("200 OK"), "setup={st_setup} {body_setup}");
+    let setup_json: serde_json::Value = serde_json::from_str(&body_setup).unwrap();
+    let admin_web_token = setup_json["token"].as_str().unwrap().to_string();
+    assert_eq!(setup_json["user"]["role"], "admin");
+
+    // Second setup attempt must be rejected (409)
+    let (st_dup, _, _) = http_request(
+        addr,
+        "POST",
+        "/api/admin/auth/setup",
+        None,
+        Some(r#"{"username":"other","password":"Password123"}"#),
+    )
+    .await;
+    assert!(st_dup.contains("409"), "expected 409, got {st_dup}");
+
+    // Unauthenticated overview must now return 401
+    let (st_401, _, _) = http_request(addr, "GET", "/api/admin/overview", None, None).await;
+    assert!(st_401.contains("401"));
+
+    // 3. Admin creates two normal member accounts: alice and bob
+    let (st_c1, _, body_c1) = http_request(
+        addr,
+        "POST",
+        "/api/admin/accounts",
+        Some(&admin_web_token),
+        Some(r#"{"username":"alice","display_name":"爱丽丝","password":"AlicePass123","enabled":true}"#),
+    )
+    .await;
+    assert!(st_c1.contains("201"), "create alice={st_c1} {body_c1}");
+    let alice_id = serde_json::from_str::<serde_json::Value>(&body_c1).unwrap()["account"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st_c2, _, body_c2) = http_request(
+        addr,
+        "POST",
+        "/api/admin/accounts",
+        Some(&admin_web_token),
+        Some(r#"{"username":"bob","display_name":"鲍勃","password":"BobPass123","enabled":true}"#),
+    )
+    .await;
+    assert!(st_c2.contains("201"), "create bob={st_c2} {body_c2}");
+
+    // 4. Admin tries to log in to Client via Signaling -> MUST BE REJECTED!
+    let mut admin_sig = TcpStream::connect(svc.signal_addr).await.unwrap();
+    send_signal(
+        &mut admin_sig,
+        &ClientSignal::AccountLogin {
+            username: "rootadmin".into(),
+            password: "AdminPass123".into(),
+            access_key_hash: None,
+        },
+    )
+    .await;
+    match recv_signal(&mut admin_sig).await {
+        ServerSignal::AccountLoginAck { ok, error, .. } => {
+            assert!(!ok);
+            assert!(error.unwrap_or_default().contains("管理员"));
+        }
+        other => panic!("Expected rejected AccountLoginAck for admin, got {other:?}"),
+    }
+
+    // 5. Enable require_account_auth via hot config
+    let (st_cfg, _, body_cfg) = http_request(
+        addr,
+        "PUT",
+        "/api/admin/config",
+        Some(&admin_web_token),
+        Some(r#"{"require_account_auth":true}"#),
+    )
+    .await;
+    assert!(st_cfg.contains("200 OK"));
+    assert!(body_cfg.contains("\"require_account_auth\":true"));
+
+    // Anonymous registration must be rejected when require_account_auth = true
+    let mut anon_sig = TcpStream::connect(svc.signal_addr).await.unwrap();
+    send_signal(
+        &mut anon_sig,
+        &ClientSignal::Register {
+            device_id: "100200300".into(),
+            host_name: "AnonPC".into(),
+            host_enabled: true,
+            tcp_listen_port: 19527,
+            local_ips: vec!["127.0.0.1".into()],
+            udp_local_port: 40100,
+            public_udp_addr: None,
+            nat_type: NatType::OpenOrCone,
+            access_key_hash: None,
+            account_token: None,
+        },
+    )
+    .await;
+    match recv_signal(&mut anon_sig).await {
+        ServerSignal::RegisterAck {
+            ok,
+            account_auth_required,
+            ..
+        } => {
+            assert!(!ok);
+            assert!(account_auth_required);
+        }
+        other => panic!("Expected RegisterAck failure for anon, got {other:?}"),
+    }
+
+    // 6. Member alice logs in to client -> succeeds, then registers device
+    let mut alice_sig = TcpStream::connect(svc.signal_addr).await.unwrap();
+    send_signal(
+        &mut alice_sig,
+        &ClientSignal::AccountLogin {
+            username: "alice".into(),
+            password: "AlicePass123".into(),
+            access_key_hash: None,
+        },
+    )
+    .await;
+    let alice_client_token = match recv_signal(&mut alice_sig).await {
+        ServerSignal::AccountLoginAck {
+            ok,
+            session_token,
+            username,
+            ..
+        } => {
+            assert!(ok);
+            assert_eq!(username.as_deref(), Some("alice"));
+            session_token.unwrap()
+        }
+        other => panic!("Expected ok AccountLoginAck for alice, got {other:?}"),
+    };
+
+    // Client session token MUST NOT work on Web Admin API
+    let (st_scope, _, _) = http_request(
+        addr,
+        "GET",
+        "/api/admin/overview",
+        Some(&alice_client_token),
+        None,
+    )
+    .await;
+    assert!(st_scope.contains("401"), "client token should not access web api");
+
+    send_signal(
+        &mut alice_sig,
+        &ClientSignal::Register {
+            device_id: "200300400".into(),
+            host_name: "Alice-Laptop".into(),
+            host_enabled: true,
+            tcp_listen_port: 19527,
+            local_ips: vec!["127.0.0.1".into()],
+            udp_local_port: 40200,
+            public_udp_addr: None,
+            nat_type: NatType::OpenOrCone,
+            access_key_hash: None,
+            account_token: Some(alice_client_token.clone()),
+        },
+    )
+    .await;
+    match recv_signal(&mut alice_sig).await {
+        ServerSignal::RegisterAck {
+            ok,
+            account_username,
+            ..
+        } => {
+            assert!(ok);
+            assert_eq!(account_username.as_deref(), Some("alice"));
+        }
+        other => panic!("Expected ok RegisterAck for alice, got {other:?}"),
+    }
+
+    // Member bob logs in and registers his device
+    let mut bob_sig = TcpStream::connect(svc.signal_addr).await.unwrap();
+    send_signal(
+        &mut bob_sig,
+        &ClientSignal::AccountLogin {
+            username: "bob".into(),
+            password: "BobPass123".into(),
+            access_key_hash: None,
+        },
+    )
+    .await;
+    let bob_client_token = match recv_signal(&mut bob_sig).await {
+        ServerSignal::AccountLoginAck {
+            ok, session_token, ..
+        } => {
+            assert!(ok);
+            session_token.unwrap()
+        }
+        other => panic!("Unexpected: {other:?}"),
+    };
+    send_signal(
+        &mut bob_sig,
+        &ClientSignal::Register {
+            device_id: "300400500".into(),
+            host_name: "Bob-Desktop".into(),
+            host_enabled: true,
+            tcp_listen_port: 19527,
+            local_ips: vec!["127.0.0.1".into()],
+            udp_local_port: 40300,
+            public_udp_addr: None,
+            nat_type: NatType::OpenOrCone,
+            access_key_hash: None,
+            account_token: Some(bob_client_token),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_signal(&mut bob_sig).await,
+        ServerSignal::RegisterAck { ok: true, .. }
+    ));
+
+    // 7. Member alice logs in to Web Management Page -> gets Member workbench isolation
+    let (st_ml, _, body_ml) = http_request(
+        addr,
+        "POST",
+        "/api/admin/auth/login",
+        None,
+        Some(r#"{"username":"alice","password":"AlicePass123"}"#),
+    )
+    .await;
+    assert!(st_ml.contains("200 OK"));
+    let ml_json: serde_json::Value = serde_json::from_str(&body_ml).unwrap();
+    assert_eq!(ml_json["user"]["role"], "member");
+    let alice_web_token = ml_json["token"].as_str().unwrap().to_string();
+
+    // Alice's overview only contains Alice-Laptop, NEVER Bob-Desktop
+    let (st_aov, _, body_aov) = http_request(
+        addr,
+        "GET",
+        "/api/admin/overview",
+        Some(&alice_web_token),
+        None,
+    )
+    .await;
+    assert!(st_aov.contains("200 OK"));
+    assert!(body_aov.contains("Alice-Laptop"));
+    assert!(!body_aov.contains("Bob-Desktop"));
+
+    // Alice cannot access admin-only endpoints (accounts, config, ACL) -> 403
+    let (st_f1, _, _) = http_request(addr, "GET", "/api/admin/accounts", Some(&alice_web_token), None).await;
+    let (st_f2, _, _) = http_request(addr, "GET", "/api/admin/config", Some(&alice_web_token), None).await;
+    let (st_f3, _, _) = http_request(
+        addr,
+        "POST",
+        "/api/admin/acl/block",
+        Some(&alice_web_token),
+        Some(r#"{"kind":"device","value":"300400500"}"#),
+    )
+    .await;
+    let (st_f4, _, _) = http_request(
+        addr,
+        "POST",
+        "/api/admin/peers/300400500/kick",
+        Some(&alice_web_token),
+        None,
+    )
+    .await;
+    assert!(st_f1.contains("403"), "st_f1={st_f1}");
+    assert!(st_f2.contains("403"), "st_f2={st_f2}");
+    assert!(st_f3.contains("403"), "st_f3={st_f3}");
+    assert!(st_f4.contains("403"), "st_f4={st_f4}");
+
+    // 8. Admin disables alice -> immediately kicks Alice-Laptop & invalidates alice_web_token
+    let (st_dis, _, _) = http_request(
+        addr,
+        "PUT",
+        &format!("/api/admin/accounts/{alice_id}"),
+        Some(&admin_web_token),
+        Some(r#"{"enabled":false}"#),
+    )
+    .await;
+    assert!(st_dis.contains("200 OK"), "disable={st_dis}");
+
+    let mut eof_buf = [0u8; 8];
+    let kicked_res = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        alice_sig.read(&mut eof_buf),
+    )
+    .await
+    .unwrap();
+    assert_eq!(kicked_res.unwrap(), 0, "disabled member client must be disconnected");
+
+    let (st_revoked, _, _) = http_request(
+        addr,
+        "GET",
+        "/api/admin/overview",
+        Some(&alice_web_token),
+        None,
+    )
+    .await;
+    assert!(st_revoked.contains("401"));
+
+    svc.shutdown().await;
+
+    // 9. Restart service from the same accounts_file -> verify persistence!
+    let svc2 = start_service(cfg).await.unwrap();
+    let addr2 = svc2.metrics_addr.unwrap();
+    let (_, _, body_st2) = http_request(addr2, "GET", "/api/admin/auth/status", None, None).await;
+    let st2_json: serde_json::Value = serde_json::from_str(&body_st2).unwrap();
+    assert_eq!(st2_json["setup_required"], false);
+    assert_eq!(st2_json["account_count"], 3);
+
+    let (st_login2, _, _) = http_request(
+        addr2,
+        "POST",
+        "/api/admin/auth/login",
+        None,
+        Some(r#"{"username":"bob","password":"BobPass123"}"#),
+    )
+    .await;
+    assert!(st_login2.contains("200 OK"));
+
+    svc2.shutdown().await;
+    let _ = std::fs::remove_file(&temp_file);
 }

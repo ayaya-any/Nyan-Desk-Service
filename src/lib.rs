@@ -1,3 +1,4 @@
+pub mod accounts;
 pub mod admin;
 pub mod config;
 pub mod protocol;
@@ -43,7 +44,7 @@ impl RunningService {
 
 pub async fn start_service(config: ServerConfig) -> Result<RunningService> {
     let tls_ctx = tls::build_tls_context(&config)?;
-    let state = AppState::new(config.clone());
+    let state = AppState::new(config.clone())?;
     if let Some(ref ctx) = tls_ctx {
         *state.tls_fingerprint.write().unwrap() = ctx.fingerprint_sha256.clone();
         state.push_event(

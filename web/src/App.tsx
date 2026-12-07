@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Laptop,
   LayoutDashboard,
@@ -10,16 +10,21 @@ import {
   Shield,
   Sliders,
   Sun,
+  UserCircle,
+  Users,
 } from 'lucide-react';
 import { api, setStoredToken, UnauthorizedError } from './api';
 import { LoginDialog } from './components/M3Dialog';
+import { AccountsPage } from './pages/AccountsPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { PeersPage } from './pages/PeersPage';
+import { ProfilePage } from './pages/ProfilePage';
 import { RelaysPage } from './pages/RelaysPage';
 import { SecurityLogsPage } from './pages/SecurityLogsPage';
 import { SettingsPage } from './pages/SettingsPage';
 import type {
   AdminOverviewPayload,
+  AuthUser,
   ColorMode,
   NavTab,
   ThemeSeed,
@@ -33,18 +38,22 @@ const SEED_OPTIONS: { id: ThemeSeed; name: string; color: string }[] = [
   { id: 'rose', name: '珊瑚绯', color: '#9C4146' },
 ];
 
-const NAV_META: Record<NavTab, { label: string; subtitle: string }> = {
+const ADMIN_NAV_META: Record<NavTab, { label: string; subtitle: string }> = {
   overview: {
     label: '运行总览',
-    subtitle: '实时遥测、打洞成功率与中继吞吐状态',
+    subtitle: '实时遥测、打洞成功率、成员接入与中继吞吐状态',
   },
   peers: {
     label: '在线设备',
-    subtitle: '管理已注册的 Nyan-Desk 客户端与 NAT 拓扑',
+    subtitle: '管理全部已注册 Nyan-Desk 客户端、成员归属与 NAT 拓扑',
   },
   relays: {
     label: '中继与配对',
     subtitle: '实时监控活跃全双工转发通道与待配对房间',
+  },
+  accounts: {
+    label: '账号管理',
+    subtitle: '管理普通成员账号的创建、启停、密码重置与在线设备',
   },
   security: {
     label: '安全与日志',
@@ -52,7 +61,42 @@ const NAV_META: Record<NavTab, { label: string; subtitle: string }> = {
   },
   settings: {
     label: '参数热配置',
-    subtitle: '在线调整并发上限、带宽限速与接入密钥',
+    subtitle: '在线调整账号认证策略、并发上限、带宽限速与接入密钥',
+  },
+  profile: {
+    label: '个人账号',
+    subtitle: '查看管理员角色权限、修改昵称与登录密码',
+  },
+};
+
+const MEMBER_NAV_META: Record<NavTab, { label: string; subtitle: string }> = {
+  overview: {
+    label: '我的工作台',
+    subtitle: '查看我名下的在线设备、中继状态与服务接入信息',
+  },
+  peers: {
+    label: '我的设备',
+    subtitle: '管理我账号名下当前在线的 Nyan-Desk 客户端设备',
+  },
+  relays: {
+    label: '我的中继',
+    subtitle: '实时查看与我相关的活跃中继会话与待配对房间',
+  },
+  accounts: {
+    label: '账号管理',
+    subtitle: '仅管理员可用',
+  },
+  security: {
+    label: '安全与日志',
+    subtitle: '仅管理员可用',
+  },
+  settings: {
+    label: '参数热配置',
+    subtitle: '仅管理员可用',
+  },
+  profile: {
+    label: '个人账号',
+    subtitle: '普通成员账号资料、权限说明与密码修改',
   },
 };
 
@@ -86,7 +130,10 @@ export function App() {
 
   const [authChecked, setAuthChecked] = useState(false);
   const [authRequired, setAuthRequired] = useState(false);
+  const [setupRequired, setSetupRequired] = useState(false);
+  const [legacyTokenEnabled, setLegacyTokenEnabled] = useState(false);
   const [authenticated, setAuthenticated] = useState(false);
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
 
   const [overview, setOverview] = useState<AdminOverviewPayload | null>(null);
   const [streamState, setStreamState] = useState<'connecting' | 'live' | 'offline'>('connecting');
@@ -101,6 +148,8 @@ export function App() {
     if (snackTimerRef.current) window.clearTimeout(snackTimerRef.current);
     snackTimerRef.current = window.setTimeout(() => setSnack(null), 3200);
   }, []);
+
+  const isAdmin = currentUser?.role !== 'member';
 
   // Apply Material You Dynamic Theme attributes to <html>
   useEffect(() => {
@@ -128,10 +177,15 @@ export function App() {
     try {
       const status = await api.getAuthStatus();
       setAuthRequired(status.auth_required);
+      setSetupRequired(status.setup_required);
+      setLegacyTokenEnabled(status.legacy_token_enabled);
       setAuthenticated(status.authenticated);
+      setCurrentUser(status.user);
     } catch {
       setAuthRequired(false);
-      setAuthenticated(true);
+      setSetupRequired(false);
+      setAuthenticated(false);
+      setCurrentUser(null);
     } finally {
       setAuthChecked(true);
     }
@@ -141,28 +195,46 @@ export function App() {
     void checkAuth();
   }, [checkAuth]);
 
-  const fetchOverviewOnce = useCallback(async (manual = false) => {
-    if (manual) setRefreshing(true);
-    try {
-      const payload = await api.getOverview();
-      setOverview(payload);
-      setLastUpdatedMs(Date.now());
-      if (manual) notify('已同步最新服务端快照');
-    } catch (err) {
-      if (err instanceof UnauthorizedError) {
-        setAuthenticated(false);
-        setAuthRequired(true);
-      } else if (manual) {
-        notify(err instanceof Error ? err.message : '拉取状态失败');
-      }
-    } finally {
-      if (manual) setRefreshing(false);
-    }
-  }, [notify]);
-
-  // Subscribe to SSE stream when authenticated
+  // Ensure member cannot stay on admin-only tabs
   useEffect(() => {
-    if (!authChecked || !authenticated) return;
+    if (!isAdmin && (tab === 'accounts' || tab === 'security' || tab === 'settings')) {
+      setTab('overview');
+    }
+  }, [isAdmin, tab]);
+
+  const needsSetupGate =
+    authChecked && setupRequired && (!authenticated || currentUser?.auth_mode === 'local_open');
+  const needsLoginGate = authChecked && authRequired && !authenticated;
+  const showAuthModal = needsSetupGate || needsLoginGate;
+
+  const fetchOverviewOnce = useCallback(
+    async (manual = false) => {
+      if (manual) setRefreshing(true);
+      try {
+        const payload = await api.getOverview();
+        setOverview(payload);
+        setLastUpdatedMs(Date.now());
+        if (manual) notify('已同步最新服务端快照');
+      } catch (err) {
+        if (err instanceof UnauthorizedError) {
+          setStoredToken('');
+          setAuthenticated(false);
+          setAuthRequired(true);
+          setCurrentUser(null);
+          setOverview(null);
+        } else if (manual) {
+          notify(err instanceof Error ? err.message : '拉取状态失败');
+        }
+      } finally {
+        if (manual) setRefreshing(false);
+      }
+    },
+    [notify],
+  );
+
+  // Subscribe to SSE stream when authenticated and not gated by initial setup
+  useEffect(() => {
+    if (!authChecked || !authenticated || showAuthModal) return;
 
     let closed = false;
     void fetchOverviewOnce(false);
@@ -182,6 +254,17 @@ export function App() {
       }
     });
 
+    es.addEventListener('auth_expired', () => {
+      if (closed) return;
+      setStoredToken('');
+      setAuthenticated(false);
+      setAuthRequired(true);
+      setCurrentUser(null);
+      setOverview(null);
+      notify('当前账号会话已失效或被停用，请重新登录');
+      es.close();
+    });
+
     es.onopen = () => {
       if (!closed) setStreamState('live');
     };
@@ -194,40 +277,87 @@ export function App() {
       closed = true;
       es.close();
     };
-  }, [authChecked, authenticated, fetchOverviewOnce]);
+  }, [authChecked, authenticated, showAuthModal, fetchOverviewOnce, notify]);
 
-  const handleLogin = async (token: string) => {
-    await api.login(token);
+  const handleSetupAdmin = async (username: string, displayName: string, password: string) => {
+    const res = await api.setupAdmin(username, displayName, password);
+    setSetupRequired(false);
+    setAuthRequired(true);
     setAuthenticated(true);
-    notify('管理员身份验证通过');
+    setCurrentUser(res.user);
+    setTab('overview');
+    notify(res.message);
   };
 
-  const handleLogout = () => {
-    setStoredToken('');
+  const handleLoginPassword = async (username: string, password: string) => {
+    const res = await api.loginWithPassword(username, password);
+    setAuthRequired(true);
+    setAuthenticated(true);
+    setCurrentUser(res.user);
+    setTab('overview');
+    notify(res.message);
+  };
+
+  const handleLoginToken = async (token: string) => {
+    const res = await api.loginWithToken(token);
+    setAuthRequired(true);
+    setAuthenticated(true);
+    setCurrentUser(res.user);
+    setTab('overview');
+    notify(res.message);
+  };
+
+  const handleLogout = async () => {
+    await api.logout();
     setAuthenticated(false);
+    setCurrentUser(null);
     setOverview(null);
-    notify('已退出管理会话');
+    setTab('overview');
+    notify('已安全退出登录');
+    await checkAuth();
   };
 
-  const navItems: {
-    id: NavTab;
-    label: string;
-    icon: typeof LayoutDashboard;
-    badge?: number;
-  }[] = [
-    { id: 'overview', label: '运行总览', icon: LayoutDashboard },
-    { id: 'peers', label: '在线设备', icon: Laptop, badge: overview?.stats.online_peers },
-    {
-      id: 'relays',
-      label: '中继与配对',
-      icon: Network,
-      badge: overview?.stats.active_relay_sessions,
-    },
-    { id: 'security', label: '安全与日志', icon: Shield },
-    { id: 'settings', label: '参数热配置', icon: Sliders },
-  ];
+  const navItems = useMemo(() => {
+    const items: {
+      id: NavTab;
+      label: string;
+      icon: typeof LayoutDashboard;
+      badge?: number;
+    }[] = isAdmin
+      ? [
+          { id: 'overview', label: '运行总览', icon: LayoutDashboard },
+          { id: 'peers', label: '在线设备', icon: Laptop, badge: overview?.stats.online_peers },
+          {
+            id: 'relays',
+            label: '中继与配对',
+            icon: Network,
+            badge: overview?.stats.active_relay_sessions,
+          },
+          {
+            id: 'accounts',
+            label: '账号管理',
+            icon: Users,
+            badge: overview?.accounts_summary?.member_total,
+          },
+          { id: 'security', label: '安全与日志', icon: Shield },
+          { id: 'settings', label: '参数热配置', icon: Sliders },
+          { id: 'profile', label: '个人账号', icon: UserCircle },
+        ]
+      : [
+          { id: 'overview', label: '我的工作台', icon: LayoutDashboard },
+          { id: 'peers', label: '我的设备', icon: Laptop, badge: overview?.stats.online_peers },
+          {
+            id: 'relays',
+            label: '我的中继',
+            icon: Network,
+            badge: overview?.stats.active_relay_sessions,
+          },
+          { id: 'profile', label: '个人账号', icon: UserCircle },
+        ];
+    return items;
+  }, [isAdmin, overview]);
 
-  const needsLogin = authChecked && authRequired && !authenticated;
+  const navMeta = isAdmin ? ADMIN_NAV_META : MEMBER_NAV_META;
 
   return (
     <div className="m3-shell">
@@ -246,7 +376,9 @@ export function App() {
           <div>
             <div className="m3-brand-title">Nyan-Desk Service</div>
             <div className="m3-brand-sub">
-              {overview ? `v${overview.server.version} · M3 Console` : 'Material 3 控制台'}
+              {overview
+                ? `v${overview.server.version} · ${isAdmin ? '管理员控制台' : '成员工作台'}`
+                : 'Material 3 控制台'}
             </div>
           </div>
         </div>
@@ -294,8 +426,8 @@ export function App() {
       <div className="m3-main">
         <header className="m3-topbar">
           <div className="m3-topbar-title">
-            <h1>{NAV_META[tab].label}</h1>
-            <span className="m3-topbar-subtitle">{NAV_META[tab].subtitle}</span>
+            <h1>{navMeta[tab].label}</h1>
+            <span className="m3-topbar-subtitle">{navMeta[tab].subtitle}</span>
           </div>
 
           <div className="m3-topbar-actions">
@@ -322,6 +454,22 @@ export function App() {
                   : '重连中…'}
             </span>
 
+            {/* Signed-in Identity Pill */}
+            {currentUser && !showAuthModal && (
+              <button
+                type="button"
+                className={`m3-pill ${isAdmin ? 'primary' : 'success'}`}
+                style={{ border: 'none', cursor: 'pointer' }}
+                onClick={() => setTab('profile')}
+                title="点击查看个人账号与修改密码"
+              >
+                <UserCircle size={14} />
+                <span>
+                  {isAdmin ? '管理员' : '成员'} · {currentUser.display_name || currentUser.username}
+                </span>
+              </button>
+            )}
+
             {/* Manual Refresh */}
             <button
               type="button"
@@ -340,10 +488,7 @@ export function App() {
             </button>
 
             {/* Material You Dynamic Seed Color Picker */}
-            <div
-              className="m3-popover-anchor"
-              onClick={(e) => e.stopPropagation()}
-            >
+            <div className="m3-popover-anchor" onClick={(e) => e.stopPropagation()}>
               <button
                 type="button"
                 className="m3-icon-btn"
@@ -388,14 +533,14 @@ export function App() {
               {mode === 'light' ? <Moon size={18} /> : <Sun size={18} />}
             </button>
 
-            {/* Sign Out if Admin Token Enabled */}
-            {authRequired && authenticated && (
+            {/* Sign Out */}
+            {authenticated && !showAuthModal && (
               <button
                 type="button"
                 className="m3-icon-btn"
-                onClick={handleLogout}
+                onClick={() => void handleLogout()}
                 title="退出登录"
-                aria-label="退出管理员登录"
+                aria-label="退出登录"
               >
                 <LogOut size={18} />
               </button>
@@ -412,19 +557,29 @@ export function App() {
                   alt="Nyan-Desk Service"
                   width={68}
                   height={68}
-                  style={{ objectFit: 'contain', filter: 'drop-shadow(0 4px 10px rgba(15, 23, 42, 0.16))' }}
+                  style={{
+                    objectFit: 'contain',
+                    filter: 'drop-shadow(0 4px 10px rgba(15, 23, 42, 0.16))',
+                  }}
                 />
                 <div style={{ fontWeight: 600 }}>
-                  {needsLogin ? '等待管理员验证…' : '正在连接 Nyan-Desk-Service 遥测接口…'}
+                  {showAuthModal
+                    ? needsSetupGate
+                      ? '请先完成系统管理员账号初始化…'
+                      : '等待账号身份验证…'
+                    : '正在连接 Nyan-Desk-Service 遥测接口…'}
                 </div>
               </div>
             </div>
           ) : (
             <>
-              {tab === 'overview' && <OverviewPage data={overview} onNavigate={setTab} />}
+              {tab === 'overview' && (
+                <OverviewPage data={overview} user={currentUser} onNavigate={setTab} />
+              )}
               {tab === 'peers' && (
                 <PeersPage
                   peers={overview.peers}
+                  isAdmin={isAdmin}
                   onRefresh={() => void fetchOverviewOnce(false)}
                   onNotify={notify}
                 />
@@ -439,7 +594,13 @@ export function App() {
                   onNotify={notify}
                 />
               )}
-              {tab === 'security' && (
+              {tab === 'accounts' && isAdmin && (
+                <AccountsPage
+                  onNotify={notify}
+                  onRefreshOverview={() => void fetchOverviewOnce(false)}
+                />
+              )}
+              {tab === 'security' && isAdmin && (
                 <SecurityLogsPage
                   events={overview.recent_events}
                   blockedDevices={overview.blocked_devices}
@@ -448,9 +609,19 @@ export function App() {
                   onNotify={notify}
                 />
               )}
-              {tab === 'settings' && (
+              {tab === 'settings' && isAdmin && (
                 <SettingsPage
                   onSaved={() => void fetchOverviewOnce(false)}
+                  onNotify={notify}
+                />
+              )}
+              {tab === 'profile' && currentUser && (
+                <ProfilePage
+                  user={currentUser}
+                  onUserUpdated={(u) => {
+                    setCurrentUser(u);
+                    void fetchOverviewOnce(false);
+                  }}
                   onNotify={notify}
                 />
               )}
@@ -461,7 +632,7 @@ export function App() {
 
       {/* Mobile Bottom M3 Navigation Bar */}
       <nav className="m3-mobile-nav" aria-label="移动端底部导航">
-        {navItems.map((item) => {
+        {navItems.slice(0, 5).map((item) => {
           const Icon = item.icon;
           const active = tab === item.id;
           return (
@@ -480,8 +651,16 @@ export function App() {
         })}
       </nav>
 
-      {/* Login Gate */}
-      {needsLogin && <LoginDialog onLogin={handleLogin} />}
+      {/* Setup / Login Gate */}
+      {showAuthModal && (
+        <LoginDialog
+          setupRequired={needsSetupGate}
+          legacyTokenEnabled={legacyTokenEnabled}
+          onSetupAdmin={handleSetupAdmin}
+          onLoginPassword={handleLoginPassword}
+          onLoginToken={handleLoginToken}
+        />
+      )}
 
       {/* M3 Snackbar */}
       {snack && (

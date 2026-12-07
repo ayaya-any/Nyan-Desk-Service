@@ -32,8 +32,12 @@ impl Drop for ActiveRelayGuard {
 struct PairedMetadata {
     host_device_id: String,
     host_name: String,
+    host_account_id: Option<String>,
+    host_username: Option<String>,
     client_device_id: String,
     client_name: String,
+    client_account_id: Option<String>,
+    client_username: Option<String>,
 }
 
 pub async fn run_relay_server(
@@ -113,8 +117,12 @@ async fn handle_relay_incoming(mut stream: TcpStream, peer_addr: SocketAddr, sta
             let meta = PairedMetadata {
                 host_device_id: room.host_device_id.clone(),
                 host_name: room.host_name.clone(),
+                host_account_id: room.host_account_id.clone(),
+                host_username: room.host_username.clone(),
                 client_device_id: room.client_device_id.clone(),
                 client_name: room.client_name.clone(),
+                client_account_id: room.client_account_id.clone(),
+                client_username: room.client_username.clone(),
             };
             match hs.role {
                 RelayRole::Host => {
@@ -207,8 +215,12 @@ async fn bridge_relay_streams(
             session_token: token.clone(),
             host_device_id: meta.host_device_id.clone(),
             host_name: meta.host_name.clone(),
+            host_account_id: meta.host_account_id.clone(),
+            host_username: meta.host_username.clone(),
             client_device_id: meta.client_device_id.clone(),
             client_name: meta.client_name.clone(),
+            client_account_id: meta.client_account_id.clone(),
+            client_username: meta.client_username.clone(),
             host_addr: host_addr.clone(),
             client_addr: client_addr.clone(),
             started_at: Instant::now(),

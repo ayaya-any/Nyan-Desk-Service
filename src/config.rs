@@ -47,6 +47,22 @@ pub struct CliArgs {
     #[arg(long, env = "NYAN_ADMIN_TOKEN")]
     pub admin_token: Option<String>,
 
+    /// Path to JSON file for persisting Admin/Member accounts
+    #[arg(long, env = "NYAN_ACCOUNTS_FILE")]
+    pub accounts_file: Option<String>,
+
+    /// Initial Admin account username when bootstrapping (default: admin)
+    #[arg(long, env = "NYAN_ADMIN_USERNAME")]
+    pub admin_username: Option<String>,
+
+    /// Initial Admin account password (optional; if omitted, first visit to Web Console opens setup wizard)
+    #[arg(long, env = "NYAN_ADMIN_PASSWORD")]
+    pub admin_password: Option<String>,
+
+    /// Require desktop/mobile clients to sign in with a Member account before registering
+    #[arg(long, env = "NYAN_REQUIRE_ACCOUNT_AUTH", default_value_t = false)]
+    pub require_account_auth: bool,
+
     /// Optional PEM certificate file to enable TLS 1.3 on Signaling (19528) and Admin Console (19531)
     #[arg(long, env = "NYAN_TLS_CERT")]
     pub tls_cert: Option<String>,
@@ -75,6 +91,10 @@ pub struct ServerConfig {
     pub metrics_bind: String,
     pub access_key: String,
     pub admin_token: String,
+    pub accounts_file: String,
+    pub admin_username: String,
+    pub admin_password: String,
+    pub require_account_auth: bool,
     pub tls_cert: String,
     pub tls_key: String,
     pub tls_self_signed: bool,
@@ -96,6 +116,10 @@ impl Default for ServerConfig {
             metrics_bind: "127.0.0.1:19531".to_string(),
             access_key: String::new(),
             admin_token: String::new(),
+            accounts_file: String::new(),
+            admin_username: "admin".to_string(),
+            admin_password: String::new(),
+            require_account_auth: false,
             tls_cert: String::new(),
             tls_key: String::new(),
             tls_self_signed: false,
@@ -142,6 +166,18 @@ impl ServerConfig {
         }
         if let Some(v) = &args.admin_token {
             cfg.admin_token = v.clone();
+        }
+        if let Some(v) = &args.accounts_file {
+            cfg.accounts_file = v.clone();
+        }
+        if let Some(v) = &args.admin_username {
+            cfg.admin_username = v.clone();
+        }
+        if let Some(v) = &args.admin_password {
+            cfg.admin_password = v.clone();
+        }
+        if args.require_account_auth {
+            cfg.require_account_auth = true;
         }
         if let Some(v) = &args.tls_cert {
             cfg.tls_cert = v.clone();
