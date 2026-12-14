@@ -298,15 +298,21 @@ where
     R: AsyncReadExt + Unpin,
     W: AsyncWriteExt + Unpin,
 {
-    // 128 KB buffer optimizes 1080p/4K H.264 video burst throughput
-    let mut buf = vec![0u8; 128 * 1024];
+    // 64 KB buffer balances high-FPS bursts with low forwarding latency; capped to 16 KB when paced.
+    let mut buf = vec![0u8; 64 * 1024];
     let mut total = 0u64;
-    let mut window_start = Instant::now();
-    let mut window_bytes = 0u64;
+    let mut last_refill = Instant::now();
+    let mut bucket_tokens: f64 = 16_384.0;
 
     loop {
         let rt = state.runtime_config();
         let idle_timeout = Duration::from_secs(rt.relay_idle_timeout_secs.max(15));
+        let max_mbps = rt.relay_max_mbps_per_session;
+        let read_cap = if max_mbps > 0 {
+            16 * 1024
+        } else {
+            buf.len()
+        };
 
         let read_op = tokio::select! {
             _ = kill_rx.changed() => {
@@ -315,7 +321,7 @@ where
                 }
                 continue;
             }
-            res = tokio::time::timeout(idle_timeout, reader.read(&mut buf)) => res,
+            res = tokio::time::timeout(idle_timeout, reader.read(&mut buf[..read_cap])) => res,
         };
 
         let n = match read_op {
@@ -323,6 +329,34 @@ where
             Ok(Ok(n)) => n,
             Ok(Err(_)) | Err(_) => break,
         };
+
+        // Smooth token-bucket pacing (true Mbps = mbps * 125_000 bytes/sec) to avoid 100ms stalls.
+        if max_mbps > 0 {
+            let bytes_per_sec = (max_mbps as f64) * 125_000.0;
+            let burst_cap = (bytes_per_sec / 50.0).clamp(16_384.0, 128_000.0);
+            let now = Instant::now();
+            let dt = now.duration_since(last_refill).as_secs_f64().min(0.5);
+            last_refill = now;
+            bucket_tokens = (bucket_tokens + bytes_per_sec * dt).min(burst_cap);
+
+            let needed = n as f64;
+            if bucket_tokens < needed {
+                let deficit = needed - bucket_tokens;
+                let wait = Duration::from_secs_f64((deficit / bytes_per_sec).min(0.25));
+                tokio::select! {
+                    _ = kill_rx.changed() => {
+                        if *kill_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(wait) => {}
+                }
+                last_refill = Instant::now();
+                bucket_tokens = 0.0;
+            } else {
+                bucket_tokens -= needed;
+            }
+        }
 
         if writer.write_all(&buf[..n]).await.is_err() {
             break;
@@ -335,24 +369,60 @@ where
             .metrics
             .total_relayed_bytes
             .fetch_add(n_u64, Ordering::Relaxed);
-
-        // Smooth 100ms sub-window bandwidth limiter (avoids 1-second micro-stutters on video frames)
-        if rt.relay_max_mbps_per_session > 0 {
-            let limit_per_100ms = (rt.relay_max_mbps_per_session as u64) * 1024 * 1024 / 10;
-            window_bytes += n_u64;
-            let elapsed = window_start.elapsed();
-            if elapsed >= Duration::from_millis(100) {
-                window_start = Instant::now();
-                window_bytes = 0;
-            } else if window_bytes > limit_per_100ms {
-                let remain = Duration::from_millis(100).saturating_sub(elapsed);
-                tokio::time::sleep(remain).await;
-                window_start = Instant::now();
-                window_bytes = 0;
-            }
-        }
     }
 
     let _ = writer.shutdown().await;
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ServerConfig;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn smooth_token_bucket_respects_true_mbps_without_long_stalls() {
+        let cfg = ServerConfig {
+            relay_max_mbps_per_session: 2, // 2 Mbps = 250_000 B/s
+            database_path: ":memory:".to_string(),
+            ..ServerConfig::default()
+        };
+        let state = AppState::new(cfg).unwrap();
+
+        let (mut src_write, src_read) = tokio::io::duplex(64 * 1024);
+        let (dst_write, mut dst_read) = tokio::io::duplex(64 * 1024);
+        let (_kill_tx, kill_rx) = watch::channel(false);
+        let dir_counter = Arc::new(AtomicU64::new(0));
+
+        // 100 KB at 2 Mbps (250 KB/s) with ~16 KB initial burst should take ~300-500 ms smoothly
+        let payload = vec![0x5Au8; 100 * 1024];
+        let writer_task = tokio::spawn(async move {
+            let _ = src_write.write_all(&payload).await;
+            let _ = src_write.shutdown().await;
+        });
+
+        let start = Instant::now();
+        let pump_task = tokio::spawn(pump_half(
+            src_read,
+            dst_write,
+            Arc::clone(&state),
+            Arc::clone(&dir_counter),
+            kill_rx,
+        ));
+
+        let mut received = Vec::new();
+        dst_read.read_to_end(&mut received).await.unwrap();
+        let elapsed = start.elapsed();
+        let pumped = pump_task.await.unwrap();
+        writer_task.await.unwrap();
+
+        assert_eq!(received.len(), 100 * 1024);
+        assert_eq!(pumped, 100 * 1024);
+        assert!(
+            elapsed >= Duration::from_millis(240) && elapsed <= Duration::from_millis(900),
+            "expected ~330ms paced transfer at 2 Mbps, took {:?}",
+            elapsed
+        );
+    }
 }

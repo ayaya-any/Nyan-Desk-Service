@@ -14,21 +14,7 @@ const PBKDF2_ITERATIONS: u32 = 20_000;
 const WEB_SESSION_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000; // 7 days
 const CLIENT_SESSION_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000; // 30 days
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AccountRole {
-    Admin,
-    Member,
-}
-
-impl AccountRole {
-    pub fn label_zh(&self) -> &'static str {
-        match self {
-            AccountRole::Admin => "管理员",
-            AccountRole::Member => "普通成员",
-        }
-    }
-}
+pub use nyan_wire::AccountRole;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionScope {
