@@ -31,6 +31,16 @@ pub struct PeerRecord {
     pub udp_local_port: u16,
     pub public_udp_addr: Option<String>,
     pub nat_type: NatType,
+    pub nat_port_delta: Option<i16>,
+    pub nat_port_random: bool,
+    pub upnp_mapped_addr: Option<String>,
+    pub public_udp_v6_addr: Option<String>,
+    pub public_tcp_addr: Option<String>,
+    pub rtt_ms: u32,
+    pub supports_nat_plan: bool,
+    pub supports_parallel_relay: bool,
+    pub supports_birthday_spray: bool,
+    pub supports_tcp_punch: bool,
     pub owner_account_id: Option<String>,
     pub owner_username: Option<String>,
     pub owner_display_name: Option<String>,
@@ -248,6 +258,7 @@ pub struct AppState {
     pub actual_relay_port: AtomicU64,
     pub actual_stun_primary_port: AtomicU64,
     pub actual_stun_secondary_port: AtomicU64,
+    pub actual_stun_tertiary_port: AtomicU64,
     pub tls_fingerprint: RwLock<String>,
     history: RwLock<VecDeque<TimeSeriesPoint>>,
     events: RwLock<VecDeque<AuditEvent>>,
@@ -298,6 +309,7 @@ impl AppState {
         let relay_port = config.relay_port as u64;
         let stun_p = config.stun_primary_port as u64;
         let stun_s = config.stun_secondary_port as u64;
+        let stun_t = config.stun_tertiary_port as u64;
         let runtime = RuntimeConfig {
             max_relay_sessions: config.max_relay_sessions,
             relay_idle_timeout_secs: config.relay_idle_timeout_secs,
@@ -324,6 +336,7 @@ impl AppState {
             actual_relay_port: AtomicU64::new(relay_port),
             actual_stun_primary_port: AtomicU64::new(stun_p),
             actual_stun_secondary_port: AtomicU64::new(stun_s),
+            actual_stun_tertiary_port: AtomicU64::new(stun_t),
             tls_fingerprint: RwLock::new(String::new()),
             history: RwLock::new(VecDeque::with_capacity(MAX_HISTORY_POINTS)),
             events: RwLock::new(initial_events),
@@ -433,6 +446,19 @@ impl AppState {
 
     pub fn stun_secondary_port(&self) -> u16 {
         self.actual_stun_secondary_port.load(Ordering::Relaxed) as u16
+    }
+
+    pub fn stun_tertiary_port(&self) -> u16 {
+        self.actual_stun_tertiary_port.load(Ordering::Relaxed) as u16
+    }
+
+    pub fn stun_alt_ip(&self) -> Option<String> {
+        let s = self.config.stun_alt_ip.trim();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s.to_string())
+        }
     }
 
     pub fn next_connection_id(&self) -> u64 {

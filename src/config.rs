@@ -40,6 +40,14 @@ pub struct CliArgs {
     #[arg(long, env = "NYAN_STUN_SECONDARY_PORT")]
     pub stun_secondary_port: Option<u16>,
 
+    /// Tertiary UDP STUN port for 3-probe linear port-stride vs random NAT detection (default: 19532, 0 to disable)
+    #[arg(long, env = "NYAN_STUN_TERTIARY_PORT")]
+    pub stun_tertiary_port: Option<u16>,
+
+    /// Optional alternate public IP advertised for multi-IP STUN probing
+    #[arg(long, env = "NYAN_STUN_ALT_IP")]
+    pub stun_alt_ip: Option<String>,
+
     /// TCP Relay forwarding port (default: 19530)
     #[arg(long, env = "NYAN_RELAY_PORT")]
     pub relay_port: Option<u16>,
@@ -88,6 +96,8 @@ pub struct ServerConfig {
     pub signal_port: u16,
     pub stun_primary_port: u16,
     pub stun_secondary_port: u16,
+    pub stun_tertiary_port: u16,
+    pub stun_alt_ip: String,
     pub relay_port: u16,
     pub metrics_bind: String,
     pub database_path: String,
@@ -129,6 +139,8 @@ struct TomlConfigFile {
     signal_port: Option<u16>,
     stun_primary_port: Option<u16>,
     stun_secondary_port: Option<u16>,
+    stun_tertiary_port: Option<u16>,
+    stun_alt_ip: Option<String>,
     relay_port: Option<u16>,
     metrics_bind: Option<String>,
     database_path: Option<String>,
@@ -153,6 +165,8 @@ struct ServerSection {
     signal_port: Option<u16>,
     stun_primary_port: Option<u16>,
     stun_secondary_port: Option<u16>,
+    stun_tertiary_port: Option<u16>,
+    stun_alt_ip: Option<String>,
     relay_port: Option<u16>,
     metrics_bind: Option<String>,
 }
@@ -202,6 +216,8 @@ impl Default for ServerConfig {
             signal_port: 19528,
             stun_primary_port: 19528,
             stun_secondary_port: 19529,
+            stun_tertiary_port: 19532,
+            stun_alt_ip: String::new(),
             relay_port: 19530,
             metrics_bind: "127.0.0.1:19531".to_string(),
             database_path: String::new(),
@@ -242,6 +258,12 @@ impl ServerConfig {
         }
         if let Some(v) = parsed.stun_secondary_port {
             cfg.stun_secondary_port = v;
+        }
+        if let Some(v) = parsed.stun_tertiary_port {
+            cfg.stun_tertiary_port = v;
+        }
+        if let Some(v) = parsed.stun_alt_ip {
+            cfg.stun_alt_ip = v;
         }
         if let Some(v) = parsed.relay_port {
             cfg.relay_port = v;
@@ -302,6 +324,12 @@ impl ServerConfig {
             }
             if let Some(v) = s.stun_secondary_port {
                 cfg.stun_secondary_port = v;
+            }
+            if let Some(v) = s.stun_tertiary_port {
+                cfg.stun_tertiary_port = v;
+            }
+            if let Some(v) = s.stun_alt_ip {
+                cfg.stun_alt_ip = v;
             }
             if let Some(v) = s.relay_port {
                 cfg.relay_port = v;
@@ -481,6 +509,12 @@ impl ServerConfig {
         if let Some(v) = args.stun_secondary_port {
             self.stun_secondary_port = v;
         }
+        if let Some(v) = args.stun_tertiary_port {
+            self.stun_tertiary_port = v;
+        }
+        if let Some(v) = &args.stun_alt_ip {
+            self.stun_alt_ip = v.clone();
+        }
         if let Some(v) = args.relay_port {
             self.relay_port = v;
         }
@@ -528,6 +562,10 @@ impl ServerConfig {
 
     pub fn stun_secondary_addr(&self) -> SocketAddr {
         SocketAddr::new(self.bind_addr, self.stun_secondary_port)
+    }
+
+    pub fn stun_tertiary_addr(&self) -> SocketAddr {
+        SocketAddr::new(self.bind_addr, self.stun_tertiary_port)
     }
 
     pub fn relay_addr(&self) -> SocketAddr {
@@ -715,9 +753,12 @@ pub const DEFAULT_TOML_TEMPLATE: &str = r#"# ===================================
 bind_addr = "0.0.0.0"
 # 信令 TCP/TLS 端口（设备注册、心跳、账号登录、设备码解析、打洞协调）
 signal_port = 19528
-# 双端口 UDP STUN / Reflexive 地址与 NAT 类型探测
+# 三端口 UDP STUN / Reflexive 地址与 NAT 端口步长/随机性探测
 stun_primary_port = 19528
 stun_secondary_port = 19529
+stun_tertiary_port = 19532
+# 可选：多 IP 服务器可配置第二公网 IP 以进一步提高对称 NAT 区分精度
+stun_alt_ip = ""
 # 高性能 TCP 中继转发端口（全双工端到端加密流零拷贝透传）
 relay_port = 19530
 # Material 3 Web 管理后台 & 指标 HTTP/HTTPS 绑定地址（设为 "0" 禁用）

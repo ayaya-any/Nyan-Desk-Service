@@ -25,6 +25,7 @@ pub struct RunningService {
     pub signal_addr: SocketAddr,
     pub stun_primary_addr: SocketAddr,
     pub stun_secondary_addr: Option<SocketAddr>,
+    pub stun_tertiary_addr: Option<SocketAddr>,
     pub relay_addr: SocketAddr,
     pub metrics_addr: Option<SocketAddr>,
     pub tls_fingerprint: Option<String>,
@@ -101,6 +102,37 @@ pub async fn start_service(config: ServerConfig) -> Result<RunningService> {
         )));
         Some(sec_addr)
     } else {
+        None
+    };
+
+    let tertiary_bind_port = if config.stun_primary_port == 0 && config.stun_secondary_port == 0 {
+        0
+    } else {
+        config.stun_tertiary_port
+    };
+    let stun_tertiary_addr = if tertiary_bind_port > 0 || config.stun_primary_port == 0 {
+        let bind_target = SocketAddr::new(config.bind_addr, tertiary_bind_port);
+        match UdpSocket::bind(bind_target).await {
+            Ok(tert_sock) => {
+                let tert_addr = tert_sock.local_addr()?;
+                state
+                    .actual_stun_tertiary_port
+                    .store(tert_addr.port() as u64, Ordering::Relaxed);
+                handles.push(tokio::spawn(stun::run_stun_listener(
+                    tert_sock,
+                    Arc::clone(&state),
+                    shutdown_rx.clone(),
+                )));
+                Some(tert_addr)
+            }
+            Err(err) => {
+                tracing::warn!(%bind_target, error = %err, "Tertiary UDP STUN port unavailable; continuing with dual-port STUN");
+                state.actual_stun_tertiary_port.store(0, Ordering::Relaxed);
+                None
+            }
+        }
+    } else {
+        state.actual_stun_tertiary_port.store(0, Ordering::Relaxed);
         None
     };
 
@@ -197,6 +229,7 @@ pub async fn start_service(config: ServerConfig) -> Result<RunningService> {
         %signal_addr,
         %stun_primary_addr,
         ?stun_secondary_addr,
+        ?stun_tertiary_addr,
         %relay_addr,
         ?metrics_addr,
         database = %state.db.display_path(),
@@ -215,6 +248,7 @@ pub async fn start_service(config: ServerConfig) -> Result<RunningService> {
         signal_addr,
         stun_primary_addr,
         stun_secondary_addr,
+        stun_tertiary_addr,
         relay_addr,
         metrics_addr,
         tls_fingerprint: tls_ctx.as_ref().map(|c| c.fingerprint_sha256.clone()),

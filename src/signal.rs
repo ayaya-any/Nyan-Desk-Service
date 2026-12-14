@@ -1,5 +1,5 @@
 use crate::accounts::SessionScope;
-use crate::protocol::{ClientSignal, NatType, ServerSignal, MAX_SIGNAL_FRAME_LEN};
+use crate::protocol::{ClientSignal, NatType, PunchStrategy, ServerSignal, MAX_SIGNAL_FRAME_LEN};
 use crate::state::{AppState, PeerRecord, RelayRoom};
 use anyhow::{bail, Result};
 use chrono::Utc;
@@ -449,6 +449,39 @@ where
                 let owner_username = Some(acc.username);
                 let owner_display_name = Some(acc.display_name);
 
+                let prev_caps = state.peers.get(&norm_id).and_then(|existing| {
+                    if existing.conn_id == conn_id {
+                        Some((
+                            existing.nat_port_delta,
+                            existing.nat_port_random,
+                            existing.upnp_mapped_addr.clone(),
+                            existing.public_udp_v6_addr.clone(),
+                            existing.public_tcp_addr.clone(),
+                            existing.rtt_ms,
+                            existing.supports_nat_plan,
+                            existing.supports_parallel_relay,
+                            existing.supports_birthday_spray,
+                            existing.supports_tcp_punch,
+                        ))
+                    } else {
+                        None
+                    }
+                });
+                let (
+                    nat_port_delta,
+                    nat_port_random,
+                    upnp_mapped_addr,
+                    public_udp_v6_addr,
+                    public_tcp_addr,
+                    rtt_ms,
+                    supports_nat_plan,
+                    supports_parallel_relay,
+                    supports_birthday_spray,
+                    supports_tcp_punch,
+                ) = prev_caps.unwrap_or((
+                    None, false, None, None, None, 0, false, false, false, false,
+                ));
+
                 let rec = PeerRecord {
                     conn_id,
                     device_id: norm_id.clone(),
@@ -460,6 +493,16 @@ where
                     udp_local_port,
                     public_udp_addr,
                     nat_type,
+                    nat_port_delta,
+                    nat_port_random,
+                    upnp_mapped_addr,
+                    public_udp_v6_addr,
+                    public_tcp_addr,
+                    rtt_ms,
+                    supports_nat_plan,
+                    supports_parallel_relay,
+                    supports_birthday_spray,
+                    supports_tcp_punch,
                     owner_account_id,
                     owner_username: owner_username.clone(),
                     owner_display_name: owner_display_name.clone(),
@@ -608,36 +651,55 @@ where
                 };
 
                 let target_id = normalize_device_id(&target_device_id);
-                let target_snapshot = state.peers.get(&target_id).map(|p| {
-                    (
-                        p.device_id.clone(),
-                        p.host_name.clone(),
-                        p.owner_account_id.clone(),
-                        p.owner_username.clone(),
-                        p.host_enabled,
-                        p.tcp_listen_port,
-                        p.local_ips.clone(),
-                        p.udp_local_port,
-                        p.public_udp_addr.clone(),
-                        p.nat_type,
-                        p.signal_tx.clone(),
-                    )
+                struct PeerConnectSnap {
+                    device_id: String,
+                    host_name: String,
+                    owner_account_id: Option<String>,
+                    owner_username: Option<String>,
+                    host_enabled: bool,
+                    tcp_listen_port: u16,
+                    local_ips: Vec<String>,
+                    udp_local_port: u16,
+                    public_udp_addr: Option<String>,
+                    nat_type: NatType,
+                    nat_port_delta: Option<i16>,
+                    nat_port_random: bool,
+                    upnp_mapped_addr: Option<String>,
+                    public_udp_v6_addr: Option<String>,
+                    public_tcp_addr: Option<String>,
+                    rtt_ms: u32,
+                    supports_nat_plan: bool,
+                    supports_parallel_relay: bool,
+                    supports_birthday_spray: bool,
+                    supports_tcp_punch: bool,
+                    signal_tx: mpsc::UnboundedSender<ServerSignal>,
+                }
+
+                let target_snapshot = state.peers.get(&target_id).map(|p| PeerConnectSnap {
+                    device_id: p.device_id.clone(),
+                    host_name: p.host_name.clone(),
+                    owner_account_id: p.owner_account_id.clone(),
+                    owner_username: p.owner_username.clone(),
+                    host_enabled: p.host_enabled,
+                    tcp_listen_port: p.tcp_listen_port,
+                    local_ips: p.local_ips.clone(),
+                    udp_local_port: p.udp_local_port,
+                    public_udp_addr: p.public_udp_addr.clone(),
+                    nat_type: p.nat_type,
+                    nat_port_delta: p.nat_port_delta,
+                    nat_port_random: p.nat_port_random,
+                    upnp_mapped_addr: p.upnp_mapped_addr.clone(),
+                    public_udp_v6_addr: p.public_udp_v6_addr.clone(),
+                    public_tcp_addr: p.public_tcp_addr.clone(),
+                    rtt_ms: p.rtt_ms,
+                    supports_nat_plan: p.supports_nat_plan,
+                    supports_parallel_relay: p.supports_parallel_relay,
+                    supports_birthday_spray: p.supports_birthday_spray,
+                    supports_tcp_punch: p.supports_tcp_punch,
+                    signal_tx: p.signal_tx.clone(),
                 });
 
-                let Some((
-                    host_id,
-                    host_name,
-                    host_account_id,
-                    host_username,
-                    host_enabled,
-                    host_tcp_port,
-                    host_local_ips,
-                    host_udp_port,
-                    host_public_udp,
-                    host_nat,
-                    host_tx,
-                )) = target_snapshot
-                else {
+                let Some(host_snap) = target_snapshot else {
                     let _ = tx.send(ServerSignal::ConnectError {
                         target_device_id: target_id,
                         error: "目标设备不在线或未连接到中继服务".to_string(),
@@ -645,13 +707,64 @@ where
                     continue;
                 };
 
-                if !host_enabled {
+                if !host_snap.host_enabled {
                     let _ = tx.send(ServerSignal::ConnectError {
                         target_device_id: target_id,
                         error: "目标设备当前已关闭被控开关".to_string(),
                     });
                     continue;
                 }
+
+                let client_caps = state.peers.get(my_id).map(|p| {
+                    (
+                        p.nat_port_delta,
+                        p.nat_port_random,
+                        p.upnp_mapped_addr.clone(),
+                        p.public_udp_v6_addr.clone(),
+                        p.public_tcp_addr.clone(),
+                        p.rtt_ms,
+                        p.supports_nat_plan,
+                        p.supports_parallel_relay,
+                        p.supports_birthday_spray,
+                        p.supports_tcp_punch,
+                    )
+                });
+                let (
+                    client_nat_delta,
+                    client_nat_random,
+                    client_upnp_addr,
+                    client_public_v6,
+                    client_public_tcp,
+                    client_rtt_ms,
+                    client_supports_nat_plan,
+                    client_supports_parallel_relay,
+                    client_supports_birthday_spray,
+                    client_supports_tcp_punch,
+                ) = client_caps.unwrap_or((
+                    None, false, None, None, None, 0, false, false, false, false,
+                ));
+
+                let host_id = host_snap.device_id;
+                let host_name = host_snap.host_name;
+                let host_account_id = host_snap.owner_account_id;
+                let host_username = host_snap.owner_username;
+                let host_tcp_port = host_snap.tcp_listen_port;
+                let host_local_ips = host_snap.local_ips;
+                let host_udp_port = host_snap.udp_local_port;
+                let host_public_udp = host_snap.upnp_mapped_addr.clone().or(host_snap.public_udp_addr);
+                let host_nat = if host_snap.upnp_mapped_addr.is_some() {
+                    NatType::OpenOrCone
+                } else {
+                    host_snap.nat_type
+                };
+                let host_tx = host_snap.signal_tx;
+
+                let eff_client_public_udp = client_upnp_addr.clone().or(client_public_udp);
+                let eff_client_nat = if client_upnp_addr.is_some() {
+                    NatType::OpenOrCone
+                } else {
+                    client_nat
+                };
 
                 let rt = state.runtime_config();
                 let session_token = AppState::generate_session_token();
@@ -662,27 +775,32 @@ where
                     client_name
                 };
 
-                let both_symmetric =
-                    host_nat == NatType::Symmetric && client_nat == NatType::Symmetric;
-                let host_has_v6 = host_local_ips.iter().any(|ip| is_global_ipv6(ip))
+                let host_has_v6 = host_snap.public_udp_v6_addr.is_some()
+                    || host_local_ips.iter().any(|ip| is_global_ipv6(ip))
                     || host_public_udp
                         .as_deref()
                         .map(|s| s.starts_with('['))
                         .unwrap_or(false);
-                let client_has_v6 = client_local_ips.iter().any(|ip| is_global_ipv6(ip))
-                    || client_public_udp
+                let client_has_v6 = client_public_v6.is_some()
+                    || client_local_ips.iter().any(|ip| is_global_ipv6(ip))
+                    || eff_client_public_udp
                         .as_deref()
                         .map(|s| s.starts_with('['))
                         .unwrap_or(false);
-                let both_global_ipv6 = host_has_v6 && client_has_v6 && host_udp_port > 0 && client_udp_port > 0;
+                let both_global_ipv6 =
+                    host_has_v6 && client_has_v6 && host_udp_port > 0 && client_udp_port > 0;
+
+                let host_local_udp_cands = format_udp_candidates(&host_local_ips, host_udp_port);
+                let host_local_tcp_cands = format_tcp_candidates(&host_local_ips, host_tcp_port);
+                let client_local_udp_cands =
+                    format_udp_candidates(&client_local_ips, client_udp_port);
 
                 let has_udp_candidates = host_public_udp.is_some()
-                    || !format_udp_candidates(&host_local_ips, host_udp_port).is_empty();
-                let client_has_udp = client_public_udp.is_some() || client_udp_port > 0;
-                let try_p2p = prefer_p2p
-                    && (!both_symmetric || both_global_ipv6)
-                    && has_udp_candidates
-                    && client_has_udp;
+                    || host_snap.public_udp_v6_addr.is_some()
+                    || !host_local_udp_cands.is_empty();
+                let client_has_udp = eff_client_public_udp.is_some()
+                    || client_public_v6.is_some()
+                    || client_udp_port > 0;
 
                 let (client_account_id, client_username) = match &registered_account {
                     Some((aid, uname, _)) => (Some(aid.clone()), Some(uname.clone())),
@@ -698,6 +816,151 @@ where
                 } else {
                     None
                 };
+
+                let same_account_tag = if same_account { " [同账号免密]" } else { "" };
+                let use_smart_plan =
+                    prefer_p2p && host_snap.supports_nat_plan && client_supports_nat_plan;
+
+                if use_smart_plan {
+                    let both_tcp_punch = host_snap.supports_tcp_punch && client_supports_tcp_punch;
+                    let both_birthday =
+                        host_snap.supports_birthday_spray && client_supports_birthday_spray;
+                    let strategy = select_punch_strategy(
+                        host_nat,
+                        host_snap.nat_port_delta,
+                        host_snap.nat_port_random,
+                        eff_client_nat,
+                        client_nat_delta,
+                        client_nat_random,
+                        both_global_ipv6,
+                        has_udp_candidates && client_has_udp,
+                        both_birthday,
+                        both_tcp_punch,
+                    );
+                    let parallel_relay_ready =
+                        host_snap.supports_parallel_relay && client_supports_parallel_relay;
+                    let max_rtt = host_snap.rtt_ms.max(client_rtt_ms);
+                    let host_delay_ms = (max_rtt.saturating_sub(host_snap.rtt_ms) / 2).min(300);
+                    let client_delay_ms = (max_rtt.saturating_sub(client_rtt_ms) / 2).min(300);
+                    let plan_timeout_ms = if parallel_relay_ready {
+                        rt.punch_timeout_ms.max(8500)
+                    } else if matches!(
+                        strategy,
+                        PunchStrategy::BirthdaySpray | PunchStrategy::PortPredict
+                    ) {
+                        rt.punch_timeout_ms.max(4500)
+                    } else {
+                        rt.punch_timeout_ms
+                    };
+
+                    state.relay_rooms.insert(
+                        session_token.clone(),
+                        RelayRoom {
+                            session_token: session_token.clone(),
+                            host_device_id: host_id.clone(),
+                            host_name: host_name.clone(),
+                            host_account_id,
+                            host_username,
+                            client_device_id: my_id.clone(),
+                            client_name: client_display.clone(),
+                            client_account_id,
+                            client_username,
+                            same_account,
+                            account_auth_token: account_auth_token.clone(),
+                            created_at: Instant::now(),
+                            created_at_ms: Utc::now().timestamp_millis(),
+                            relay_notified: parallel_relay_ready,
+                            waiting_host: None,
+                            waiting_client: None,
+                        },
+                    );
+
+                    state
+                        .metrics
+                        .total_punch_attempts
+                        .fetch_add(1, Ordering::Relaxed);
+                    state.push_event(
+                        "info",
+                        "punch",
+                        format!(
+                            "智能穿透协调 [{}]{}: {} ({}) → {} ({}){}",
+                            strategy.label_zh(),
+                            if parallel_relay_ready {
+                                " + 秒连中继热升级"
+                            } else {
+                                ""
+                            },
+                            client_display,
+                            my_id,
+                            host_name,
+                            host_id,
+                            same_account_tag
+                        ),
+                    );
+
+                    let host_plan = ServerSignal::NatPunchPlan {
+                        session_token: session_token.clone(),
+                        role: "host".to_string(),
+                        peer_device_id: my_id.clone(),
+                        peer_name: client_display.clone(),
+                        strategy,
+                        punch_delay_ms: host_delay_ms,
+                        parallel_relay_ready,
+                        relay_port,
+                        punch_timeout_ms: plan_timeout_ms,
+                        peer_nat_type: eff_client_nat,
+                        peer_nat_port_delta: client_nat_delta,
+                        peer_nat_port_random: client_nat_random,
+                        peer_public_udp_addr: eff_client_public_udp,
+                        peer_public_udp_v6_addr: client_public_v6,
+                        peer_public_tcp_addr: client_public_tcp,
+                        peer_local_udp_addrs: client_local_udp_cands,
+                        peer_local_tcp_addrs: Vec::new(),
+                        same_account,
+                        account_auth_token: account_auth_token.clone(),
+                    };
+
+                    let client_plan = ServerSignal::NatPunchPlan {
+                        session_token: session_token.clone(),
+                        role: "client".to_string(),
+                        peer_device_id: host_id.clone(),
+                        peer_name: host_name.clone(),
+                        strategy,
+                        punch_delay_ms: client_delay_ms,
+                        parallel_relay_ready,
+                        relay_port,
+                        punch_timeout_ms: plan_timeout_ms,
+                        peer_nat_type: host_nat,
+                        peer_nat_port_delta: host_snap.nat_port_delta,
+                        peer_nat_port_random: host_snap.nat_port_random,
+                        peer_public_udp_addr: host_public_udp,
+                        peer_public_udp_v6_addr: host_snap.public_udp_v6_addr,
+                        peer_public_tcp_addr: host_snap.public_tcp_addr,
+                        peer_local_udp_addrs: host_local_udp_cands,
+                        peer_local_tcp_addrs: host_local_tcp_cands,
+                        same_account,
+                        account_auth_token,
+                    };
+
+                    if host_tx.send(host_plan).is_err() {
+                        state.relay_rooms.remove(&session_token);
+                        let _ = tx.send(ServerSignal::ConnectError {
+                            target_device_id: host_id,
+                            error: "目标设备信令通道已断开".to_string(),
+                        });
+                        continue;
+                    }
+                    let _ = tx.send(client_plan);
+                    continue;
+                }
+
+                // Legacy peer fallback path (100% backward-compatible PunchCoordinate / RelayReady)
+                let both_symmetric =
+                    host_nat == NatType::Symmetric && eff_client_nat == NatType::Symmetric;
+                let try_p2p = prefer_p2p
+                    && (!both_symmetric || both_global_ipv6)
+                    && has_udp_candidates
+                    && client_has_udp;
 
                 state.relay_rooms.insert(
                     session_token.clone(),
@@ -721,8 +984,6 @@ where
                     },
                 );
 
-                let same_account_tag = if same_account { " [同账号免密]" } else { "" };
-
                 if try_p2p {
                     state
                         .metrics
@@ -742,11 +1003,8 @@ where
                         role: "host".to_string(),
                         peer_device_id: my_id.clone(),
                         peer_name: client_display.clone(),
-                        peer_public_udp_addr: client_public_udp.clone(),
-                        peer_local_udp_addrs: format_udp_candidates(
-                            &client_local_ips,
-                            client_udp_port,
-                        ),
+                        peer_public_udp_addr: eff_client_public_udp,
+                        peer_local_udp_addrs: client_local_udp_cands,
                         peer_local_tcp_addrs: Vec::new(),
                         punch_timeout_ms: rt.punch_timeout_ms,
                         relay_port,
@@ -759,9 +1017,9 @@ where
                         role: "client".to_string(),
                         peer_device_id: host_id.clone(),
                         peer_name: host_name.clone(),
-                        peer_public_udp_addr: host_public_udp.clone(),
-                        peer_local_udp_addrs: format_udp_candidates(&host_local_ips, host_udp_port),
-                        peer_local_tcp_addrs: format_tcp_candidates(&host_local_ips, host_tcp_port),
+                        peer_public_udp_addr: host_public_udp,
+                        peer_local_udp_addrs: host_local_udp_cands,
+                        peer_local_tcp_addrs: host_local_tcp_cands,
                         punch_timeout_ms: rt.punch_timeout_ms,
                         relay_port,
                         same_account,
@@ -859,6 +1117,94 @@ where
             ClientSignal::FallbackToRelay { session_token } => {
                 trigger_relay_fallback(&state, &session_token, "P2P 打洞未成功，切换至中继转发");
             }
+
+            ClientSignal::NatCapabilities {
+                nat_port_delta,
+                nat_port_random,
+                upnp_mapped_addr,
+                public_udp_v6_addr,
+                public_tcp_addr,
+                rtt_ms,
+                supports_parallel_relay,
+                supports_birthday_spray,
+                supports_tcp_punch,
+            } => {
+                if let Some(ref dev_id) = registered_device_id {
+                    if let Some(mut peer) = state.peers.get_mut(dev_id) {
+                        if peer.conn_id == conn_id {
+                            peer.nat_port_delta = nat_port_delta;
+                            peer.nat_port_random = nat_port_random;
+                            peer.upnp_mapped_addr = upnp_mapped_addr;
+                            peer.public_udp_v6_addr = public_udp_v6_addr;
+                            peer.public_tcp_addr = public_tcp_addr;
+                            peer.rtt_ms = rtt_ms;
+                            peer.supports_nat_plan = true;
+                            peer.supports_parallel_relay = supports_parallel_relay;
+                            peer.supports_birthday_spray = supports_birthday_spray;
+                            peer.supports_tcp_punch = supports_tcp_punch;
+                            peer.last_seen = Instant::now();
+                        }
+                    }
+                }
+                let _ = tx.send(ServerSignal::StunEndpoints {
+                    stun_tertiary_port: state.stun_tertiary_port(),
+                    stun_alt_ip: state.stun_alt_ip(),
+                    observed_tcp_port: peer_addr.port(),
+                });
+            }
+
+            ClientSignal::FreshCandidates {
+                session_token,
+                public_udp_addr,
+                public_udp_v6_addr,
+                public_tcp_addr,
+                nat_port_delta,
+                nat_port_random,
+                local_udp_addrs,
+            } => {
+                let Some(ref my_id) = registered_device_id else {
+                    continue;
+                };
+                // Look up paired peer in EITHER pending `relay_rooms` OR already-active `active_relays`
+                // (essential when `parallel_relay_ready = true` moved the session to `active_relays`!).
+                let paired_peer_id = state
+                    .relay_rooms
+                    .get(&session_token)
+                    .and_then(|room| {
+                        if room.host_device_id == *my_id {
+                            Some(room.client_device_id.clone())
+                        } else if room.client_device_id == *my_id {
+                            Some(room.host_device_id.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| {
+                        state.active_relays.get(&session_token).and_then(|rel| {
+                            if rel.host_device_id == *my_id {
+                                Some(rel.client_device_id.clone())
+                            } else if rel.client_device_id == *my_id {
+                                Some(rel.host_device_id.clone())
+                            } else {
+                                None
+                            }
+                        })
+                    });
+
+                if let Some(peer_id) = paired_peer_id {
+                    if let Some(peer) = state.peers.get(&peer_id) {
+                        let _ = peer.signal_tx.send(ServerSignal::PeerFreshCandidates {
+                            session_token,
+                            public_udp_addr,
+                            public_udp_v6_addr,
+                            public_tcp_addr,
+                            nat_port_delta,
+                            nat_port_random,
+                            local_udp_addrs,
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -933,5 +1279,40 @@ fn trigger_relay_fallback(state: &Arc<AppState>, session_token: &str, reason: &s
             same_account,
             account_auth_token,
         });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_punch_strategy(
+    host_nat: NatType,
+    host_delta: Option<i16>,
+    host_random: bool,
+    client_nat: NatType,
+    client_delta: Option<i16>,
+    client_random: bool,
+    both_global_ipv6: bool,
+    both_have_udp: bool,
+    both_support_birthday: bool,
+    both_support_tcp_punch: bool,
+) -> PunchStrategy {
+    if both_global_ipv6 {
+        return PunchStrategy::Ipv6First;
+    }
+    if !both_have_udp && both_support_tcp_punch {
+        return PunchStrategy::TcpSimultaneous;
+    }
+    if host_nat != NatType::Symmetric && client_nat != NatType::Symmetric {
+        return PunchStrategy::Direct;
+    }
+
+    let any_random = host_random
+        || client_random
+        || (host_nat == NatType::Symmetric && host_delta.is_none())
+        || (client_nat == NatType::Symmetric && client_delta.is_none());
+
+    if any_random && both_support_birthday {
+        PunchStrategy::BirthdaySpray
+    } else {
+        PunchStrategy::PortPredict
     }
 }

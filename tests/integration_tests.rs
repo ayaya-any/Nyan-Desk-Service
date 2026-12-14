@@ -2052,3 +2052,242 @@ async fn test_standalone_login_and_setup_spa_routes() {
 
     svc.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_tri_port_stun_smart_nat_punch_plan_and_trickle_candidates() {
+    use nyan_desk_service::protocol::PunchStrategy;
+
+    let svc = start_service(test_config()).await.unwrap();
+    let tok = issue_member_client_token(&svc, "natplan_member");
+
+    // 1. Verify 3-port STUN returns 3 distinct server ports
+    let stun_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let r1 = stun_probe(&stun_sock, svc.stun_primary_addr, 3001).await;
+    let r2 = stun_probe(&stun_sock, svc.stun_secondary_addr.unwrap(), 3002).await;
+    let r3 = stun_probe(&stun_sock, svc.stun_tertiary_addr.unwrap(), 3003).await;
+    assert_ne!(r1.server_port, r2.server_port);
+    assert_ne!(r2.server_port, r3.server_port);
+    assert_ne!(r1.server_port, r3.server_port);
+
+    // 2. Register Host (Linear Symmetric +2, RTT=80ms) and Client (Linear Symmetric +4, RTT=20ms)
+    let mut host_s = TcpStream::connect(svc.signal_addr).await.unwrap();
+    let mut client_s = TcpStream::connect(svc.signal_addr).await.unwrap();
+
+    send_signal(
+        &mut host_s,
+        &ClientSignal::Register {
+            device_id: "555111222".into(),
+            host_name: "SymHost".into(),
+            host_enabled: true,
+            tcp_listen_port: 19527,
+            local_ips: vec!["127.0.0.1".into()],
+            udp_local_port: 51001,
+            public_udp_addr: Some("198.51.100.10:40000".into()),
+            nat_type: NatType::Symmetric,
+            account_token: Some(tok.clone()),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_signal(&mut host_s).await,
+        ServerSignal::RegisterAck { ok: true, .. }
+    ));
+
+    send_signal(
+        &mut host_s,
+        &ClientSignal::NatCapabilities {
+            nat_port_delta: Some(2),
+            nat_port_random: false,
+            upnp_mapped_addr: None,
+            public_udp_v6_addr: None,
+            public_tcp_addr: Some("198.51.100.10:41000".into()),
+            rtt_ms: 80,
+            supports_parallel_relay: true,
+            supports_birthday_spray: true,
+            supports_tcp_punch: true,
+        },
+    )
+    .await;
+    match recv_signal(&mut host_s).await {
+        ServerSignal::StunEndpoints {
+            stun_tertiary_port,
+            observed_tcp_port,
+            ..
+        } => {
+            assert_eq!(stun_tertiary_port, svc.stun_tertiary_addr.unwrap().port());
+            assert!(observed_tcp_port > 0);
+        }
+        other => panic!("Expected StunEndpoints for Host, got {other:?}"),
+    }
+
+    send_signal(
+        &mut client_s,
+        &ClientSignal::Register {
+            device_id: "555333444".into(),
+            host_name: "SymClient".into(),
+            host_enabled: false,
+            tcp_listen_port: 0,
+            local_ips: vec!["127.0.0.1".into()],
+            udp_local_port: 51002,
+            public_udp_addr: Some("203.0.113.20:50000".into()),
+            nat_type: NatType::Symmetric,
+            account_token: Some(tok),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_signal(&mut client_s).await,
+        ServerSignal::RegisterAck { ok: true, .. }
+    ));
+    // Drain AccountPeersUpdated broadcast on Host
+    let _ = recv_signal(&mut host_s).await;
+
+    send_signal(
+        &mut client_s,
+        &ClientSignal::NatCapabilities {
+            nat_port_delta: Some(4),
+            nat_port_random: false,
+            upnp_mapped_addr: None,
+            public_udp_v6_addr: None,
+            public_tcp_addr: Some("203.0.113.20:51000".into()),
+            rtt_ms: 20,
+            supports_parallel_relay: true,
+            supports_birthday_spray: true,
+            supports_tcp_punch: true,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_signal(&mut client_s).await,
+        ServerSignal::StunEndpoints { .. }
+    ));
+
+    // 3. ConnectRequest: Dual Linear Symmetric MUST get NatPunchPlan(PortPredict) + parallel_relay_ready + RTT delay!
+    send_signal(
+        &mut client_s,
+        &ClientSignal::ConnectRequest {
+            target_device_id: "555111222".into(),
+            client_name: "SymClient".into(),
+            local_ips: vec!["127.0.0.1".into()],
+            udp_local_port: 51002,
+            public_udp_addr: Some("203.0.113.20:50000".into()),
+            nat_type: NatType::Symmetric,
+            prefer_p2p: true,
+        },
+    )
+    .await;
+
+    let session_token = match recv_signal(&mut host_s).await {
+        ServerSignal::NatPunchPlan {
+            session_token,
+            strategy,
+            punch_delay_ms,
+            parallel_relay_ready,
+            peer_nat_port_delta,
+            ..
+        } => {
+            assert_eq!(strategy, PunchStrategy::PortPredict);
+            assert_eq!(punch_delay_ms, 0); // Host RTT=80 is slower -> launches immediately
+            assert!(parallel_relay_ready);
+            assert_eq!(peer_nat_port_delta, Some(4));
+            session_token
+        }
+        other => panic!("Expected NatPunchPlan for Host, got {other:?}"),
+    };
+
+    match recv_signal(&mut client_s).await {
+        ServerSignal::NatPunchPlan {
+            strategy,
+            punch_delay_ms,
+            parallel_relay_ready,
+            peer_nat_port_delta,
+            ..
+        } => {
+            assert_eq!(strategy, PunchStrategy::PortPredict);
+            assert_eq!(punch_delay_ms, 30); // (80 - 20) / 2 = 30ms RTT sync!
+            assert!(parallel_relay_ready);
+            assert_eq!(peer_nat_port_delta, Some(2));
+        }
+        other => panic!("Expected NatPunchPlan for Client, got {other:?}"),
+    }
+
+    // 4. Verify FreshCandidates trickle forwarding between paired peers
+    send_signal(
+        &mut client_s,
+        &ClientSignal::FreshCandidates {
+            session_token: session_token.clone(),
+            public_udp_addr: Some("203.0.113.20:50004".into()),
+            public_udp_v6_addr: None,
+            public_tcp_addr: None,
+            nat_port_delta: Some(4),
+            nat_port_random: false,
+            local_udp_addrs: vec![],
+        },
+    )
+    .await;
+    match recv_signal(&mut host_s).await {
+        ServerSignal::PeerFreshCandidates {
+            session_token: tok_rx,
+            public_udp_addr,
+            nat_port_delta,
+            ..
+        } => {
+            assert_eq!(tok_rx, session_token);
+            assert_eq!(public_udp_addr.as_deref(), Some("203.0.113.20:50004"));
+            assert_eq!(nat_port_delta, Some(4));
+        }
+        other => panic!("Expected PeerFreshCandidates on Host, got {other:?}"),
+    }
+
+    // 5. Switch Client to Random Symmetric and verify BirthdaySpray strategy selection!
+    send_signal(
+        &mut client_s,
+        &ClientSignal::NatCapabilities {
+            nat_port_delta: None,
+            nat_port_random: true,
+            upnp_mapped_addr: None,
+            public_udp_v6_addr: None,
+            public_tcp_addr: None,
+            rtt_ms: 20,
+            supports_parallel_relay: true,
+            supports_birthday_spray: true,
+            supports_tcp_punch: true,
+        },
+    )
+    .await;
+    let _ = recv_signal(&mut client_s).await; // StunEndpoints
+
+    send_signal(
+        &mut client_s,
+        &ClientSignal::ConnectRequest {
+            target_device_id: "555111222".into(),
+            client_name: "SymClient".into(),
+            local_ips: vec!["127.0.0.1".into()],
+            udp_local_port: 51002,
+            public_udp_addr: Some("203.0.113.20:59123".into()),
+            nat_type: NatType::Symmetric,
+            prefer_p2p: true,
+        },
+    )
+    .await;
+    match recv_signal(&mut host_s).await {
+        ServerSignal::NatPunchPlan {
+            strategy,
+            peer_nat_port_random,
+            ..
+        } => {
+            assert_eq!(strategy, PunchStrategy::BirthdaySpray);
+            assert!(peer_nat_port_random);
+        }
+        other => panic!("Expected BirthdaySpray NatPunchPlan for Host, got {other:?}"),
+    }
+    assert!(matches!(
+        recv_signal(&mut client_s).await,
+        ServerSignal::NatPunchPlan {
+            strategy: PunchStrategy::BirthdaySpray,
+            ..
+        }
+    ));
+
+    svc.shutdown().await;
+}
