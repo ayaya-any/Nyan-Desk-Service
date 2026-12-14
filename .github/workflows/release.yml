@@ -113,14 +113,23 @@ jobs:
             cross_arm64: false
 
     steps:
-      - name: Checkout repository
+      - name: Checkout Nyan-Desk-Service
         uses: actions/checkout@v4
+        with:
+          path: Nyan-Desk-Service
+
+      - name: Checkout Nyan-Desk-Core
+        uses: actions/checkout@v4
+        with:
+          repository: ayaya-any/Nyan-Desk-Core
+          ref: master
+          path: Nyan-Desk-Core
 
       - name: Download embedded web/dist
         uses: actions/download-artifact@v4
         with:
           name: web-dist
-          path: web/dist
+          path: Nyan-Desk-Service/web/dist
 
       - name: Install ARM64 Linux cross toolchain
         if: matrix.cross_arm64
@@ -137,12 +146,17 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+          workspaces: |
+            Nyan-Desk-Service
+            Nyan-Desk-Core
 
       - name: Run Rust integration tests
         if: matrix.run_tests
-        run: cargo test --test integration_tests
+        working-directory: Nyan-Desk-Service
+        run: cargo test --lib && cargo test --test integration_tests
 
       - name: Build release binary
+        working-directory: Nyan-Desk-Service
         env:
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
           AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
@@ -152,6 +166,7 @@ jobs:
       - name: Package tar.gz archive (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash
+        working-directory: Nyan-Desk-Service
         run: |
           set -euo pipefail
           TAG="${{ needs.build-web.outputs.release_tag }}"
@@ -167,6 +182,7 @@ jobs:
       - name: Package zip archive (Windows)
         if: matrix.archive == 'zip'
         shell: pwsh
+        working-directory: Nyan-Desk-Service
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = "${{ needs.build-web.outputs.release_tag }}"
@@ -182,7 +198,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: asset-${{ matrix.label }}
-          path: release-assets/*
+          path: Nyan-Desk-Service/release-assets/*
           if-no-files-found: error
           retention-days: 7
 

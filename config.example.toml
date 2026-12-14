@@ -10,9 +10,12 @@
 bind_addr = "0.0.0.0"
 # 信令 TCP/TLS 端口（设备注册、心跳、账号登录、设备码解析、打洞协调）
 signal_port = 19528
-# 双端口 UDP STUN / Reflexive 地址与 NAT 类型探测
+# 三端口 UDP STUN / Reflexive 地址与 NAT 端口步长/随机性探测
 stun_primary_port = 19528
 stun_secondary_port = 19529
+stun_tertiary_port = 19532
+# 可选：多 IP 服务器可配置第二公网 IP 以进一步提高对称 NAT 区分精度
+stun_alt_ip = ""
 # 高性能 TCP 中继转发端口（全双工端到端加密流零拷贝透传）
 relay_port = 19530
 # Material 3 Web 管理后台 & 指标 HTTP/HTTPS 绑定地址（设为 "0" 禁用）
