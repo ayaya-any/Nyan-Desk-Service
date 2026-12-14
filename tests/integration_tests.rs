@@ -765,13 +765,13 @@ async fn test_admin_live_relay_kick_and_runtime_config_hot_reload() {
         "PUT",
         "/api/admin/config",
         None,
-        Some(r#"{"max_relay_sessions":64,"relay_max_mbps_per_session":50,"punch_timeout_ms":4200}"#),
+        Some(r#"{"max_relay_sessions":64,"relay_idle_timeout_secs":180,"punch_timeout_ms":4200}"#),
     )
     .await;
     assert!(st_put.contains("200 OK"));
     let cfg_json: serde_json::Value = serde_json::from_str(&body_put).unwrap();
     assert_eq!(cfg_json["max_relay_sessions"], 64);
-    assert_eq!(cfg_json["relay_max_mbps_per_session"], 50);
+    assert_eq!(cfg_json["relay_idle_timeout_secs"], 180);
     assert_eq!(cfg_json["punch_timeout_ms"], 4200);
 
     // 2. Establish an active relay bridge and force-kick it via Admin API
@@ -1782,14 +1782,14 @@ async fn test_toml_config_loading_and_hot_reload_persistence() {
         "PUT",
         "/api/admin/config",
         None,
-        Some(r#"{"max_relay_sessions":512,"relay_max_mbps_per_session":80,"peer_ttl_secs":60,"punch_timeout_ms":3600}"#),
+        Some(r#"{"max_relay_sessions":512,"relay_idle_timeout_secs":240,"peer_ttl_secs":60,"punch_timeout_ms":3600}"#),
     )
     .await;
     assert!(st_put.contains("200 OK"), "put={st_put}");
     let put_json: serde_json::Value = serde_json::from_str(&body_put).unwrap();
     assert_eq!(put_json["persisted_to_config"], true);
     assert_eq!(put_json["max_relay_sessions"], 512);
-    assert_eq!(put_json["relay_max_mbps_per_session"], 80);
+    assert_eq!(put_json["relay_idle_timeout_secs"], 240);
 
     svc.shutdown().await;
 
@@ -1798,11 +1798,11 @@ async fn test_toml_config_loading_and_hot_reload_persistence() {
     assert!(raw_toml.contains("# Nyan-Desk-Service 配置文件"));
     let reloaded = ServerConfig::from_toml_file(&cfg_path).unwrap();
     assert_eq!(reloaded.max_relay_sessions, 512);
-    assert_eq!(reloaded.relay_max_mbps_per_session, 80);
+    assert_eq!(reloaded.relay_idle_timeout_secs, 240);
     assert_eq!(reloaded.peer_ttl_secs, 60);
     assert_eq!(reloaded.punch_timeout_ms, 3600);
 
-    // 5. Legacy flat TOML format still parses cleanly
+    // 5. Legacy flat TOML format (including removed relay_max_mbps_per_session) still parses cleanly
     let legacy = ServerConfig::from_toml_str(
         r#"
         bind_addr = "127.0.0.1"
@@ -1810,6 +1810,7 @@ async fn test_toml_config_loading_and_hot_reload_persistence() {
         relay_port = 29530
         database_path = "legacy.db"
         max_relay_sessions = 128
+        relay_max_mbps_per_session = 50
         "#,
     )
     .unwrap();

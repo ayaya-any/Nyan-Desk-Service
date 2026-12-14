@@ -90,7 +90,6 @@ struct AclReq {
 struct UpdateConfigReq {
     max_relay_sessions: Option<usize>,
     relay_idle_timeout_secs: Option<u64>,
-    relay_max_mbps_per_session: Option<u32>,
     peer_ttl_secs: Option<u64>,
     punch_timeout_ms: Option<u32>,
 }
@@ -99,7 +98,6 @@ struct UpdateConfigReq {
 struct ConfigResponse {
     max_relay_sessions: usize,
     relay_idle_timeout_secs: u64,
-    relay_max_mbps_per_session: u32,
     peer_ttl_secs: u64,
     punch_timeout_ms: u32,
     config_file_path: Option<String>,
@@ -933,7 +931,6 @@ async fn handle_get_config(
     Json(ConfigResponse {
         max_relay_sessions: rt.max_relay_sessions,
         relay_idle_timeout_secs: rt.relay_idle_timeout_secs,
-        relay_max_mbps_per_session: rt.relay_max_mbps_per_session,
         peer_ttl_secs: rt.peer_ttl_secs,
         punch_timeout_ms: rt.punch_timeout_ms,
         config_file_path: state
@@ -972,9 +969,6 @@ async fn handle_update_config(
     if let Some(v) = req.relay_idle_timeout_secs {
         rt.relay_idle_timeout_secs = v.clamp(15, 86400);
     }
-    if let Some(v) = req.relay_max_mbps_per_session {
-        rt.relay_max_mbps_per_session = v.min(10000);
-    }
     if let Some(v) = req.peer_ttl_secs {
         rt.peer_ttl_secs = v.clamp(15, 600);
     }
@@ -986,7 +980,6 @@ async fn handle_update_config(
     Json(ConfigResponse {
         max_relay_sessions: rt.max_relay_sessions,
         relay_idle_timeout_secs: rt.relay_idle_timeout_secs,
-        relay_max_mbps_per_session: rt.relay_max_mbps_per_session,
         peer_ttl_secs: rt.peer_ttl_secs,
         punch_timeout_ms: rt.punch_timeout_ms,
         config_file_path: state

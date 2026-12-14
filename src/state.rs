@@ -82,7 +82,6 @@ pub struct ActiveRelayRecord {
 pub struct RuntimeConfig {
     pub max_relay_sessions: usize,
     pub relay_idle_timeout_secs: u64,
-    pub relay_max_mbps_per_session: u32,
     pub peer_ttl_secs: u64,
     pub punch_timeout_ms: u32,
 }
@@ -195,7 +194,6 @@ pub struct ServerEndpointsInfo {
     pub stun_secondary_port: u16,
     pub relay_port: u16,
     pub max_relay_sessions: usize,
-    pub relay_max_mbps_per_session: u32,
     pub accounts_initialized: bool,
     pub admin_auth_enabled: bool,
     pub tls_enabled: bool,
@@ -303,7 +301,6 @@ impl AppState {
         let runtime = RuntimeConfig {
             max_relay_sessions: config.max_relay_sessions,
             relay_idle_timeout_secs: config.relay_idle_timeout_secs,
-            relay_max_mbps_per_session: config.relay_max_mbps_per_session,
             peer_ttl_secs: config.peer_ttl_secs,
             punch_timeout_ms: config.punch_timeout_ms,
         };
@@ -359,7 +356,6 @@ impl AppState {
                     path,
                     updated.max_relay_sessions,
                     updated.relay_idle_timeout_secs,
-                    updated.relay_max_mbps_per_session,
                     updated.peer_ttl_secs,
                     updated.punch_timeout_ms,
                 ) {
@@ -827,7 +823,6 @@ impl AppState {
             stun_secondary_port: self.stun_secondary_port(),
             relay_port: self.relay_port(),
             max_relay_sessions: rt.max_relay_sessions,
-            relay_max_mbps_per_session: rt.relay_max_mbps_per_session,
             accounts_initialized: self.accounts.has_admin(),
             admin_auth_enabled: !self.config.admin_token.is_empty() || self.accounts.has_admin(),
             tls_enabled: !self.tls_fingerprint.read().unwrap().is_empty(),

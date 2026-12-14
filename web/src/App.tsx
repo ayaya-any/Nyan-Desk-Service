@@ -100,7 +100,7 @@ const ADMIN_NAV_META: Record<NavTab, { label: string; subtitle: string }> = {
   },
   settings: {
     label: '参数热配置',
-    subtitle: '在线调整并发上限、带宽限速、设备 TTL 与打洞参数（自动同步 TOML）',
+    subtitle: '在线调整并发上限、空闲超时、设备 TTL 与打洞参数（自动同步 TOML）',
   },
   profile: {
     label: '个人账号',
@@ -755,7 +755,6 @@ export function App() {
                   activeRelays={overview.active_relays}
                   pendingRooms={overview.pending_rooms}
                   maxRelays={overview.server.max_relay_sessions}
-                  maxMbpsPerSession={overview.server.relay_max_mbps_per_session}
                   onRefresh={() => void fetchOverviewOnce(false)}
                   onNotify={notify}
                 />

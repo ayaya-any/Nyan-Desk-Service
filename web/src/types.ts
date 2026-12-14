@@ -24,7 +24,6 @@ export interface ServerEndpointsInfo {
   stun_secondary_port: number;
   relay_port: number;
   max_relay_sessions: number;
-  relay_max_mbps_per_session: number;
   accounts_initialized: boolean;
   admin_auth_enabled: boolean;
   tls_enabled?: boolean;
@@ -206,7 +205,6 @@ export interface ActionResponse {
 export interface ConfigResponse {
   max_relay_sessions: number;
   relay_idle_timeout_secs: number;
-  relay_max_mbps_per_session: number;
   peer_ttl_secs: number;
   punch_timeout_ms: number;
   config_file_path?: string | null;
@@ -218,7 +216,6 @@ export interface ConfigResponse {
 export interface UpdateConfigRequest {
   max_relay_sessions?: number;
   relay_idle_timeout_secs?: number;
-  relay_max_mbps_per_session?: number;
   peer_ttl_secs?: number;
   punch_timeout_ms?: number;
 }

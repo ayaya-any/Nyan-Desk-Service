@@ -44,8 +44,6 @@ self_signed = false
 max_relay_sessions = 256
 # 空闲中继会话超时断开（秒）
 relay_idle_timeout_secs = 120
-# 单条中继会话最大带宽上限（Mbps，0 表示不限速，支持热更新）
-relay_max_mbps_per_session = 0
 # 在线设备心跳超时 TTL（秒）
 peer_ttl_secs = 45
 # UDP P2P 打洞等待超时（毫秒），超时后自动通知客户端回落至 TCP 中继转发

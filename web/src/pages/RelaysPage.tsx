@@ -16,7 +16,6 @@ interface RelaysPageProps {
   activeRelays: ActiveRelaySummary[];
   pendingRooms: PendingRoomSummary[];
   maxRelays: number;
-  maxMbpsPerSession: number;
   onRefresh: () => void;
   onNotify: (msg: string) => void;
 }
@@ -25,7 +24,6 @@ export function RelaysPage({
   activeRelays,
   pendingRooms,
   maxRelays,
-  maxMbpsPerSession,
   onRefresh,
   onNotify,
 }: RelaysPageProps) {
@@ -58,8 +56,7 @@ export function RelaysPage({
               活跃 TCP 中继桥接（{activeRelays.length} / {maxRelays}）
             </h2>
             <p className="m3-card-desc">
-              128 KB 高吞吐全双工缓冲区 · 当前单会话平滑限速：
-              {maxMbpsPerSession > 0 ? `${maxMbpsPerSession} Mbps` : '不限速'}
+              128 KB 高吞吐全双工缓冲区 · 全速零限流直通转发（最大带宽由中继服务器链路承载）
             </p>
           </div>
           <span className="m3-pill primary">

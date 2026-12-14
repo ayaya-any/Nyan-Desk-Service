@@ -18,7 +18,6 @@ interface SettingsPageProps {
 export function SettingsPage({ onSaved, onNotify }: SettingsPageProps) {
   const [serverCfg, setServerCfg] = useState<ConfigResponse | null>(null);
   const [maxRelays, setMaxRelays] = useState(256);
-  const [maxMbps, setMaxMbps] = useState(0);
   const [idleSecs, setIdleSecs] = useState(120);
   const [peerTtl, setPeerTtl] = useState(65);
   const [punchMs, setPunchMs] = useState(3500);
@@ -31,7 +30,6 @@ export function SettingsPage({ onSaved, onNotify }: SettingsPageProps) {
       const cfg = await api.getConfig();
       setServerCfg(cfg);
       setMaxRelays(cfg.max_relay_sessions);
-      setMaxMbps(cfg.relay_max_mbps_per_session);
       setIdleSecs(cfg.relay_idle_timeout_secs);
       setPeerTtl(cfg.peer_ttl_secs);
       setPunchMs(cfg.punch_timeout_ms);
@@ -50,7 +48,6 @@ export function SettingsPage({ onSaved, onNotify }: SettingsPageProps) {
   const isDirty =
     serverCfg !== null &&
     (maxRelays !== serverCfg.max_relay_sessions ||
-      maxMbps !== serverCfg.relay_max_mbps_per_session ||
       idleSecs !== serverCfg.relay_idle_timeout_secs ||
       peerTtl !== serverCfg.peer_ttl_secs ||
       punchMs !== serverCfg.punch_timeout_ms);
@@ -61,7 +58,6 @@ export function SettingsPage({ onSaved, onNotify }: SettingsPageProps) {
     try {
       const payload: UpdateConfigRequest = {
         max_relay_sessions: Number(maxRelays) || 1,
-        relay_max_mbps_per_session: Math.max(0, Number(maxMbps) || 0),
         relay_idle_timeout_secs: Number(idleSecs) || 120,
         peer_ttl_secs: Number(peerTtl) || 65,
         punch_timeout_ms: Number(punchMs) || 3500,
@@ -69,7 +65,6 @@ export function SettingsPage({ onSaved, onNotify }: SettingsPageProps) {
       const updated = await api.updateConfig(payload);
       setServerCfg(updated);
       setMaxRelays(updated.max_relay_sessions);
-      setMaxMbps(updated.relay_max_mbps_per_session);
       setIdleSecs(updated.relay_idle_timeout_secs);
       setPeerTtl(updated.peer_ttl_secs);
       setPunchMs(updated.punch_timeout_ms);
@@ -123,20 +118,6 @@ export function SettingsPage({ onSaved, onNotify }: SettingsPageProps) {
               onChange={(e) => setMaxRelays(Number(e.target.value))}
             />
             <span className="m3-field-hint">范围 1 – 10000，超出上限的新中继连接将被拒绝</span>
-          </div>
-
-          <div className="m3-field">
-            <label htmlFor="cfg-max-mbps">单会话中继带宽上限（Mbps）</label>
-            <input
-              id="cfg-max-mbps"
-              type="number"
-              min={0}
-              max={10000}
-              className="m3-input mono"
-              value={maxMbps}
-              onChange={(e) => setMaxMbps(Number(e.target.value))}
-            />
-            <span className="m3-field-hint">设为 0 表示不限速；采用 100ms 平滑窗口令牌限流</span>
           </div>
 
           <div className="m3-field">

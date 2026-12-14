@@ -93,7 +93,7 @@ export function OverviewPage({ data, user, onNavigate }: OverviewPageProps) {
               {formatBytes(stats.total_relayed_bytes)}
             </div>
             <div className="m3-kpi-sub">
-              <span>单会话限速 {server.relay_max_mbps_per_session > 0 ? `${server.relay_max_mbps_per_session} Mbps` : '不限速'}</span>
+              <span>128 KB 全双工高速直通</span>
             </div>
           </div>
 
@@ -554,12 +554,10 @@ export function OverviewPage({ data, user, onNavigate }: OverviewPageProps) {
 
             <div className="m3-card-tonal" style={{ padding: '12px 14px', borderRadius: 16 }}>
               <div style={{ fontSize: 12, color: 'var(--md-sys-color-on-surface-variant)' }}>
-                单会话限速上限
+                最大并发中继数
               </div>
               <div className="mono" style={{ fontSize: 16, fontWeight: 700, marginTop: 2 }}>
-                {server.relay_max_mbps_per_session > 0
-                  ? `${server.relay_max_mbps_per_session} Mbps`
-                  : '无上限'}
+                {server.max_relay_sessions} 路
               </div>
             </div>
           </div>

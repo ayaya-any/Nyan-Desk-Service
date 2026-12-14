@@ -100,7 +100,6 @@ pub struct ServerConfig {
     pub tls_self_signed: bool,
     pub max_relay_sessions: usize,
     pub relay_idle_timeout_secs: u64,
-    pub relay_max_mbps_per_session: u32,
     pub peer_ttl_secs: u64,
     pub punch_timeout_ms: u32,
     pub log_level: String,
@@ -142,7 +141,6 @@ struct TomlConfigFile {
     tls_self_signed: Option<bool>,
     max_relay_sessions: Option<usize>,
     relay_idle_timeout_secs: Option<u64>,
-    relay_max_mbps_per_session: Option<u32>,
     peer_ttl_secs: Option<u64>,
     punch_timeout_ms: Option<u32>,
     log_level: Option<String>,
@@ -187,7 +185,6 @@ struct TlsSection {
 struct RelaySection {
     max_relay_sessions: Option<usize>,
     relay_idle_timeout_secs: Option<u64>,
-    relay_max_mbps_per_session: Option<u32>,
     peer_ttl_secs: Option<u64>,
     punch_timeout_ms: Option<u32>,
 }
@@ -217,7 +214,6 @@ impl Default for ServerConfig {
             tls_self_signed: false,
             max_relay_sessions: 256,
             relay_idle_timeout_secs: 120,
-            relay_max_mbps_per_session: 0,
             peer_ttl_secs: 45,
             punch_timeout_ms: 2800,
             log_level: "info".to_string(),
@@ -282,9 +278,6 @@ impl ServerConfig {
         }
         if let Some(v) = parsed.relay_idle_timeout_secs {
             cfg.relay_idle_timeout_secs = v;
-        }
-        if let Some(v) = parsed.relay_max_mbps_per_session {
-            cfg.relay_max_mbps_per_session = v;
         }
         if let Some(v) = parsed.peer_ttl_secs {
             cfg.peer_ttl_secs = v;
@@ -353,9 +346,6 @@ impl ServerConfig {
             }
             if let Some(v) = r.relay_idle_timeout_secs {
                 cfg.relay_idle_timeout_secs = v;
-            }
-            if let Some(v) = r.relay_max_mbps_per_session {
-                cfg.relay_max_mbps_per_session = v;
             }
             if let Some(v) = r.peer_ttl_secs {
                 cfg.peer_ttl_secs = v;
@@ -551,7 +541,6 @@ pub fn persist_runtime_values_to_toml(
     path: &Path,
     max_relay_sessions: usize,
     relay_idle_timeout_secs: u64,
-    relay_max_mbps_per_session: u32,
     peer_ttl_secs: u64,
     punch_timeout_ms: u32,
 ) -> Result<()> {
@@ -568,10 +557,6 @@ pub fn persist_runtime_values_to_toml(
     targets.insert(
         "relay_idle_timeout_secs",
         relay_idle_timeout_secs.to_string(),
-    );
-    targets.insert(
-        "relay_max_mbps_per_session",
-        relay_max_mbps_per_session.to_string(),
     );
     targets.insert("peer_ttl_secs", peer_ttl_secs.to_string());
     targets.insert("punch_timeout_ms", punch_timeout_ms.to_string());
@@ -626,7 +611,6 @@ pub fn persist_runtime_values_to_toml(
     let ordered_keys = [
         "max_relay_sessions",
         "relay_idle_timeout_secs",
-        "relay_max_mbps_per_session",
         "peer_ttl_secs",
         "punch_timeout_ms",
     ];
@@ -765,8 +749,6 @@ self_signed = false
 max_relay_sessions = 256
 # 空闲中继会话超时断开（秒）
 relay_idle_timeout_secs = 120
-# 单条中继会话最大带宽上限（Mbps，0 表示不限速，支持热更新）
-relay_max_mbps_per_session = 0
 # 在线设备心跳超时 TTL（秒）
 peer_ttl_secs = 45
 # UDP P2P 打洞等待超时（毫秒），超时后自动通知客户端回落至 TCP 中继转发
