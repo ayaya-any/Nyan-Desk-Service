@@ -14,6 +14,86 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
+const RELAY_SOCKET_BUF_BYTES: i32 = 1024 * 1024; // 1 MB for high-RTT 30 Mbps+ cross-region relays
+
+#[cfg(windows)]
+struct HighResTimerGuard;
+
+#[cfg(windows)]
+impl HighResTimerGuard {
+    fn acquire() -> Self {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeBeginPeriod(period: u32) -> u32;
+        }
+        unsafe {
+            timeBeginPeriod(1);
+        }
+        Self
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeEndPeriod(period: u32) -> u32;
+        }
+        unsafe {
+            timeEndPeriod(1);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn tune_relay_tcp_buffers(stream: &TcpStream, bytes: i32) {
+    use std::os::windows::io::AsRawSocket;
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn setsockopt(s: usize, level: i32, optname: i32, optval: *const i8, optlen: i32) -> i32;
+    }
+    const SOL_SOCKET: i32 = 0xFFFF;
+    const SO_SNDBUF: i32 = 0x1001;
+    const SO_RCVBUF: i32 = 0x1002;
+    let raw = stream.as_raw_socket() as usize;
+    unsafe {
+        let _ = setsockopt(raw, SOL_SOCKET, SO_SNDBUF, (&bytes as *const i32).cast(), 4);
+        let _ = setsockopt(raw, SOL_SOCKET, SO_RCVBUF, (&bytes as *const i32).cast(), 4);
+    }
+}
+
+#[cfg(unix)]
+fn tune_relay_tcp_buffers(stream: &TcpStream, bytes: i32) {
+    use std::os::unix::io::AsRawFd;
+    extern "C" {
+        fn setsockopt(
+            fd: i32,
+            level: i32,
+            optname: i32,
+            optval: *const std::ffi::c_void,
+            optlen: u32,
+        ) -> i32;
+    }
+    #[cfg(target_os = "linux")]
+    const SOL_SOCKET: i32 = 1;
+    #[cfg(target_os = "linux")]
+    const SO_SNDBUF: i32 = 7;
+    #[cfg(target_os = "linux")]
+    const SO_RCVBUF: i32 = 8;
+    #[cfg(not(target_os = "linux"))]
+    const SOL_SOCKET: i32 = 0xFFFF;
+    #[cfg(not(target_os = "linux"))]
+    const SO_SNDBUF: i32 = 0x1001;
+    #[cfg(not(target_os = "linux"))]
+    const SO_RCVBUF: i32 = 0x1002;
+    let fd = stream.as_raw_fd();
+    unsafe {
+        let _ = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, (&bytes as *const i32).cast(), 4);
+        let _ = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, (&bytes as *const i32).cast(), 4);
+    }
+}
+
 struct ActiveRelayGuard {
     state: Arc<AppState>,
     token: String,
@@ -59,6 +139,7 @@ pub async fn run_relay_server(
                 match accepted {
                     Ok((stream, peer_addr)) => {
                         let _ = stream.set_nodelay(true);
+                        tune_relay_tcp_buffers(&stream, RELAY_SOCKET_BUF_BYTES);
                         let st = Arc::clone(&state);
                         tokio::spawn(async move {
                             handle_relay_incoming(stream, peer_addr, st).await;
@@ -298,20 +379,25 @@ where
     R: AsyncReadExt + Unpin,
     W: AsyncWriteExt + Unpin,
 {
-    // 64 KB buffer balances high-FPS bursts with low forwarding latency; capped to 16 KB when paced.
+    // 64 KB buffer balances high-FPS 30 Mbps+ bursts with low forwarding latency.
+    #[cfg(windows)]
+    let _timer_guard = HighResTimerGuard::acquire();
+
     let mut buf = vec![0u8; 64 * 1024];
     let mut total = 0u64;
     let mut last_refill = Instant::now();
-    let mut bucket_tokens: f64 = 16_384.0;
+    let mut bucket_tokens: f64 = 32_768.0;
 
     loop {
         let rt = state.runtime_config();
         let idle_timeout = Duration::from_secs(rt.relay_idle_timeout_secs.max(15));
         let max_mbps = rt.relay_max_mbps_per_session;
-        let read_cap = if max_mbps > 0 {
-            16 * 1024
-        } else {
+        let read_cap = if max_mbps == 0 || max_mbps > 15 {
             buf.len()
+        } else if max_mbps > 5 {
+            32 * 1024
+        } else {
+            16 * 1024
         };
 
         let read_op = tokio::select! {
@@ -330,10 +416,11 @@ where
             Ok(Err(_)) | Err(_) => break,
         };
 
-        // Smooth token-bucket pacing (true Mbps = mbps * 125_000 bytes/sec) to avoid 100ms stalls.
+        // Smooth token-bucket pacing (true Mbps = mbps * 125_000 bytes/sec).
+        // Carries over tokens earned during OS sleep overshoot so 10-30+ Mbps never hits a timer wall.
         if max_mbps > 0 {
             let bytes_per_sec = (max_mbps as f64) * 125_000.0;
-            let burst_cap = (bytes_per_sec / 50.0).clamp(16_384.0, 128_000.0);
+            let burst_cap = (bytes_per_sec * 0.04).clamp(32_768.0, 256_000.0);
             let now = Instant::now();
             let dt = now.duration_since(last_refill).as_secs_f64().min(0.5);
             last_refill = now;
@@ -343,6 +430,7 @@ where
             if bucket_tokens < needed {
                 let deficit = needed - bucket_tokens;
                 let wait = Duration::from_secs_f64((deficit / bytes_per_sec).min(0.25));
+                let sleep_start = Instant::now();
                 tokio::select! {
                     _ = kill_rx.changed() => {
                         if *kill_rx.borrow() {
@@ -351,8 +439,11 @@ where
                     }
                     _ = tokio::time::sleep(wait) => {}
                 }
-                last_refill = Instant::now();
-                bucket_tokens = 0.0;
+                let after_sleep = Instant::now();
+                let actual_dt = after_sleep.duration_since(sleep_start).as_secs_f64().min(0.5);
+                last_refill = after_sleep;
+                bucket_tokens =
+                    (bucket_tokens + bytes_per_sec * actual_dt - needed).clamp(-burst_cap, burst_cap);
             } else {
                 bucket_tokens -= needed;
             }
@@ -424,5 +515,73 @@ mod tests {
             "expected ~330ms paced transfer at 2 Mbps, took {:?}",
             elapsed
         );
+    }
+
+    #[tokio::test]
+    async fn token_bucket_achieves_full_3_to_30_mbps_without_windows_timer_wall() {
+        for &limit_mbps in &[3u32, 5, 10, 15, 20, 30] {
+            let cfg = ServerConfig {
+                relay_max_mbps_per_session: limit_mbps,
+                database_path: ":memory:".to_string(),
+                ..ServerConfig::default()
+            };
+            let state = AppState::new(cfg).unwrap();
+            let (mut src_write, src_read) = tokio::io::duplex(256 * 1024);
+            let (dst_write, mut dst_read) = tokio::io::duplex(256 * 1024);
+            let (_kill_tx, kill_rx) = watch::channel(false);
+            let dir_counter = Arc::new(AtomicU64::new(0));
+
+            // Transfer ~0.6s worth of traffic at `limit_mbps`
+            let total_bytes = (limit_mbps as usize) * 75_000;
+            let writer_task = tokio::spawn(async move {
+                let chunk = vec![0x5Au8; 32 * 1024];
+                let mut rem = total_bytes;
+                while rem > 0 {
+                    let n = rem.min(chunk.len());
+                    if src_write.write_all(&chunk[..n]).await.is_err() {
+                        break;
+                    }
+                    rem -= n;
+                }
+                let _ = src_write.shutdown().await;
+            });
+
+            let start = Instant::now();
+            let pump_task = tokio::spawn(pump_half(
+                src_read,
+                dst_write,
+                Arc::clone(&state),
+                Arc::clone(&dir_counter),
+                kill_rx,
+            ));
+
+            let mut rx = 0usize;
+            let mut rbuf = vec![0u8; 64 * 1024];
+            while let Ok(n) = dst_read.read(&mut rbuf).await {
+                if n == 0 {
+                    break;
+                }
+                rx += n;
+            }
+            let elapsed = start.elapsed().as_secs_f64();
+            let _ = pump_task.await;
+            let _ = writer_task.await;
+            assert_eq!(rx, total_bytes);
+            let actual_mbps = (rx as f64 * 8.0) / elapsed / 1_000_000.0;
+            let eff = actual_mbps / (limit_mbps as f64);
+            println!(
+                "relay limit {:>2} Mbps -> measured {:>5.2} Mbps (efficiency {:>5.1}%)",
+                limit_mbps,
+                actual_mbps,
+                eff * 100.0
+            );
+            assert!(
+                eff >= 0.85 && eff <= 1.25,
+                "relay limit {} Mbps produced {:.2} Mbps (eff {:.1}%)",
+                limit_mbps,
+                actual_mbps,
+                eff * 100.0
+            );
+        }
     }
 }
