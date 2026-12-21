@@ -42,7 +42,7 @@ pub async fn run_stun_listener(
                         state.metrics.total_stun_probes.fetch_add(1, Ordering::Relaxed);
                         let resp = StunProbeResponse {
                             tx_id,
-                            public_ip: peer_addr.ip().to_string(),
+                            public_ip: peer_addr.ip().to_canonical().to_string(),
                             public_port: peer_addr.port(),
                             server_port: local_port,
                         };

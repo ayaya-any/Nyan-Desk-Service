@@ -150,7 +150,7 @@ async fn handle_signal_client<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let observed_ip = peer_addr.ip().to_string();
+    let observed_ip = peer_addr.ip().to_canonical().to_string();
     let conn_id = state.next_connection_id();
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (tx, mut rx) = mpsc::unbounded_channel::<ServerSignal>();
@@ -1100,14 +1100,25 @@ where
                         .metrics
                         .total_punch_successes
                         .fetch_add(1, Ordering::Relaxed);
-                    let removed = state.relay_rooms.remove(&session_token);
-                    let desc = removed
-                        .map(|(_, r)| format!("{} ↔ {}", r.client_name, r.host_name))
-                        .unwrap_or_else(|| session_token[..session_token.len().min(8)].to_string());
+                    // Only remove the pending RelayRoom when parallel Relay was NOT notified;
+                    // when `relay_notified == true` (`parallel_relay_ready`), both peers are
+                    // actively dialing Relay TCP for initial auth + NYUP hot-upgrade, so
+                    // removing the room before Relay pairing finishes would fail Relay with ERR_EXPIRED!
+                    let desc = if let Some((_, r)) =
+                        state.relay_rooms.remove_if(&session_token, |_, r| !r.relay_notified)
+                    {
+                        format!("{} ↔ {}", r.client_name, r.host_name)
+                    } else if let Some(r) = state.relay_rooms.get(&session_token) {
+                        format!("{} ↔ {} (热升级)", r.client_name, r.host_name)
+                    } else if let Some(rel) = state.active_relays.get(&session_token) {
+                        format!("{} ↔ {} (热升级)", rel.client_name, rel.host_name)
+                    } else {
+                        session_token[..session_token.len().min(8)].to_string()
+                    };
                     state.push_event(
                         "success",
                         "punch",
-                        format!("P2P UDP 打洞直连成功: {}", desc),
+                        format!("P2P 打洞直连成功: {}", desc),
                     );
                 } else {
                     trigger_relay_fallback(&state, &session_token, "P2P 打洞超时，自动切换至中继转发");
