@@ -533,6 +533,9 @@ where
                     ),
                 );
                 if let Some(replaced) = state.peers.insert(norm_id.clone(), rec) {
+                    if replaced.conn_id != conn_id {
+                        let _ = replaced.kick_tx.send(true);
+                    }
                     if let Some(aid) = replaced.owner_account_id {
                         if aid != current_account_id {
                             prev_account_ids.push(aid);
@@ -577,10 +580,17 @@ where
                         if peer.conn_id == conn_id {
                             let status_changed =
                                 peer.host_enabled != host_enabled || peer.nat_type != nat_type;
+                            let udp_port_changed = peer.udp_local_port != udp_local_port;
                             peer.host_enabled = host_enabled;
                             peer.udp_local_port = udp_local_port;
                             peer.public_udp_addr = public_udp_addr;
                             peer.nat_type = nat_type;
+                            if udp_port_changed {
+                                // Peer rotated its warm UDP socket; drop stale router mapping / IPv6 port
+                                // until fresh NatCapabilities arrives for the new socket.
+                                peer.upnp_mapped_addr = None;
+                                peer.public_udp_v6_addr = None;
+                            }
                             peer.last_seen = Instant::now();
                             if status_changed {
                                 if let Some(aid) = peer.owner_account_id.clone() {
