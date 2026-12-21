@@ -4,14 +4,14 @@
 
 ## 核心能力
 
-- **设备注册与信令中心（TCP `19528`）**
+- **设备注册与信令中心（TCP `19528`，支持 TLS 1.3）**
   - 管理 9 位设备码在线状态与心跳保活，连接中继服务器强制要求普通成员账号登录，并支持运行期动态 ACL 封禁（按设备码 / 来源 IP）。
-  - 收到主控端连接请求后，自动根据双方 NAT 类型（Cone vs Symmetric）决定直走 **P2P UDP 打洞** 还是 **TCP 中继转发**。
-- **双端口 UDP STUN / Reflexive 地址探测（UDP `19528` + `19529`）**
-  - 返回客户端公网映射 `IP:Port`，客户端通过同套接字探测双端口即可区分 Cone NAT（可打洞）与 Symmetric NAT（需中继）。
-- **同步 P2P 打洞协调 + 无缝中继回退**
-  - 同时向被控端与主控端下发 `PunchCoordinate`（公网 UDP 候选 + 局域网 UDP/TCP 候选 + 唯一 `session_token`），指导双方同步双向发包打通 NAT 洞口。
-  - 若打洞超时或失败，主控端上报 `FallbackToRelay`，服务端立即通知双方通过同一 `session_token` 切换至中继端口。
+  - 同设备码重连上线时自动踢除被替代的旧连接，心跳端口轮换时自动清理过期 UPnP/IPv6 映射，并对双栈监听下的 IPv4-mapped IPv6 地址自动规范化。
+- **3 端口 UDP STUN / Reflexive 地址探测（UDP `19528` + `19529` + 可选 `19532` 与备选 IP）**
+  - 返回规范化公网映射 `IP:Port`，客户端通过同套接字顺序探测多端口即可精确区分 Cone NAT、线性步长 Symmetric NAT（`PortPredict`）与随机端口 Symmetric NAT（`BirthdaySpray`）。
+- **智能多策略 P2P 打洞计划 + 并行中继秒连与无感热升级**
+  - 结合双方 NAT 画像、Global IPv6 能力与 UPnP/NAT-PMP 映射下发 `NatPunchPlan`（`Direct` / `Ipv6First` / `PortPredict` / `BirthdaySpray` / `TcpSimultaneous`）并实时转发 `FreshCandidates` Trickle 候选（同时兼容旧版 `PunchCoordinate`）。
+  - 支持 `parallel_relay_ready` 并行中继模式：优先 150 ms 级建立加密中继并在后台同步打洞，快速打洞成功时保留中继房间直至 `"NYUP"` 热升级完成，防止中继配对提前失效。
 - **高吞吐端到端加密 TCP 中继转发（TCP `19530`）**
   - 40 字节二进制握手配对（`NYRL` + 角色 + 32 字节 hex `session_token`），128 KB 全双工异步透传缓冲区，服务端完全不接触明文画面与键鼠数据（保留两端 ECDH-P256 + AES-256-GCM 端到端加密）。
   - 支持最大并发会话数、1 MB TCP 套接字缓冲区全速直通转发、空闲超时回收、实时双向流量追踪与管理员强制断开。
@@ -90,7 +90,7 @@ npm run build
 
 ## 自动发布（GitHub Actions）
 
-项目已配置 [.github/workflows/release.yml](.github/workflows/release.yml)，推送形如 `v*` 的 Git Tag（如 `v0.1.0`）时会自动构建内嵌 M3 前端的跨平台单文件发布包并发布至 GitHub Releases：
+项目已配置 [.github/workflows/release.yml](.github/workflows/release.yml)，推送形如 `v*` 的 Git Tag（如 `v0.2.2`）时会自动构建内嵌 M3 前端的跨平台单文件发布包并发布至 GitHub Releases：
 
 - `linux-x86_64`（`.tar.gz`）
 - `linux-aarch64`（`.tar.gz`）
@@ -99,6 +99,6 @@ npm run build
 - `SHA256SUMS.txt`
 
 ```powershell
-git tag v0.1.0
-git push origin v0.1.0
+git tag -a v0.2.2 -m "Release v0.2.2"
+git push origin master v0.2.2
 ```
